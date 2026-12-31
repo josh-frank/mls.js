@@ -4,6 +4,7 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const mls = require('../mls.js');
+const KEY = new Uint8Array(32).fill(7); // storage key for tests
 const m = mls.internal;
 const load = f => JSON.parse(fs.readFileSync(path.join(process.argv[2], f + '.json')));
 const h = s => new Uint8Array(Buffer.from(s, 'hex'));
@@ -46,11 +47,10 @@ async function fuzzDecoders() {
 async function makeGroup(names) {
   const people = [];
   for (const name of names) {
-    const made = await mls.createKeyPackage(name);
+    const made = await mls.createKeyPackage(name, KEY);
     const kp = await mls.readKeyPackage(made.keyPackage);
-    const r = new m.Reader(made.secrets);
-    r.uint(1); r.vec();
-    people.push({ kp, encryptionPriv: r.vec().slice(), signaturePriv: r.vec().slice() });
+    const { encryptionPriv, signaturePriv } = await m.openSecrets(made.secrets, KEY);
+    people.push({ kp, encryptionPriv, signaturePriv });
   }
   let tree = [{ nodeType: 1, leafNode: people[0].kp.leafNode }];
   for (const p of people.slice(1)) tree = m.addLeaf(tree, p.kp.leafNode).tree;

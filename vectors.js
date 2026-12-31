@@ -4,6 +4,7 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const mls = require('../mls.js');
+const KEY = new Uint8Array(32).fill(7); // storage key for tests
 const m = mls.internal;
 const dir = process.argv[2];
 const load = f => JSON.parse(fs.readFileSync(path.join(dir, f + '.json')));
@@ -51,7 +52,7 @@ const tests = {
     for (const v of suite1('welcome')) // signatures made by other implementations
       await mls.readKeyPackage(h(v.key_package), { now: Number(m.decode(m.codecs.MLSMessage,
         h(v.key_package)).keyPackage.leafNode.notBefore) + 1 });
-    const { keyPackage, secrets } = await mls.createKeyPackage('alice');
+    const { keyPackage, secrets } = await mls.createKeyPackage('alice', KEY);
     const kp = await mls.readKeyPackage(keyPackage);
     assert.strictEqual(Buffer.from(kp.leafNode.credential.identity).toString(), 'alice');
     assert(secrets.length > keyPackage.length);
@@ -135,10 +136,10 @@ const tests = {
     .map(file => [file, async () => {
       let cases = 0, epochs = 0;
       for (const v of suite1(file)) {
-        const secrets = m.codecs.KeyPackageSecrets.write({ format: 1, initPriv: h(v.init_priv),
-          encryptionPriv: h(v.encryption_priv), signaturePriv: h(v.signature_priv), keyPackage: h(v.key_package) });
+        const secrets = await m.sealSecrets({ initPriv: h(v.init_priv), encryptionPriv: h(v.encryption_priv),
+          signaturePriv: h(v.signature_priv), keyPackage: h(v.key_package) }, KEY);
         const psks = v.external_psks.map(p => ({ id: h(p.psk_id), secret: h(p.psk) }));
-        let group = await mls.joinGroup(h(v.welcome), { secrets },
+        let group = await mls.joinGroup(h(v.welcome), { secrets }, KEY,
           { ratchetTree: v.ratchet_tree && h(v.ratchet_tree), psks });
         eq(group.secrets.epochAuthenticator, v.initial_epoch_authenticator, file + ' join ' + cases);
         for (const e of v.epochs) {
@@ -154,11 +155,11 @@ const tests = {
     }])),
   async 'group round trip'() {
     const people = {};
-    for (const n of ['alice', 'bob', 'carol']) people[n] = await mls.createKeyPackage(n);
-    let alice = await mls.createGroup('room', people.alice);
+    for (const n of ['alice', 'bob', 'carol']) people[n] = await mls.createKeyPackage(n, KEY);
+    let alice = await mls.createGroup('room', people.alice, KEY);
     let step = await alice.commit({ add: [people.bob.keyPackage] });
     alice = step.group;
-    let bob = await mls.joinGroup(step.welcome, people.bob);
+    let bob = await mls.joinGroup(step.welcome, people.bob, KEY);
     assert.strictEqual(alice.safetyCode(), bob.safetyCode());
     const text = b => Buffer.from(b).toString();
     const [one, two] = await Promise.all([alice.encrypt(Buffer.from('one')), alice.encrypt(Buffer.from('two'))]);
@@ -169,7 +170,7 @@ const tests = {
     step = await bob.commit({ add: [people.carol.keyPackage] }); // the newcomer commits
     bob = step.group;
     ({ group: alice } = await alice.process(step.commit));
-    let carol = await mls.joinGroup(step.welcome, people.carol);
+    let carol = await mls.joinGroup(step.welcome, people.carol, KEY);
     assert.strictEqual(carol.safetyCode(), alice.safetyCode());
     assert.strictEqual(carol.safetyCode(), bob.safetyCode());
     assert.deepStrictEqual(await alice.exportSecret('files'), await carol.exportSecret('files'));

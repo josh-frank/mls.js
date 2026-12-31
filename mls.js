@@ -544,17 +544,23 @@ function checkStorageKey(key) {
   if (!(key instanceof Uint8Array) || key.length !== 32) throw new TypeError('storage key must be 32 bytes');
 }
 // the kind is authenticated, so one sort of blob can't be loaded as another
-async function seal(kind, key, text) {
-  const nonce = crypto.getRandomValues(new Uint8Array(NN)), plain = utf8(text);
+async function sealBytes(kind, key, plain) {
+  checkStorageKey(key);
+  const nonce = crypto.getRandomValues(new Uint8Array(NN));
   const sealed = await aead('encrypt', key, nonce, utf8('mls.js v1 ' + kind), plain);
   wipe(plain);
   return concat(nonce, sealed);
 }
-async function unseal(kind, key, blob) {
+async function seal(kind, key, text) { return sealBytes(kind, key, utf8(text)); }
+async function unsealBytes(kind, key, blob) {
   checkStorageKey(key);
   let plain;
   try { plain = await aead('decrypt', key, blob.slice(0, NN), utf8('mls.js v1 ' + kind), blob.slice(NN)); }
   catch (e) { throw new Error('wrong storage key, or not a saved ' + kind); }
+  return plain;
+}
+async function unseal(kind, key, blob) {
+  const plain = await unsealBytes(kind, key, blob);
   const value = unpack(JSON.parse(new TextDecoder().decode(plain)));
   wipe(plain);
   return value;
@@ -578,10 +584,19 @@ async function createIdentity(name) {
 }
 const loadIdentity = async (blob, key) => new Identity(await unseal('identity', key, blob));
 
+// consumes (wipes) the private keys it is given
+async function sealSecrets(fields, storageKey) {
+  const plain = KeyPackageSecrets.write({ format: SECRETS_FORMAT, ...fields });
+  const sealed = await sealBytes('key package secrets', storageKey, plain);
+  wipe(plain);
+  return sealed;
+}
+
 /* who: an Identity, or a string or bytes for a throwaway one. Resolves to two blobs:
  *   keyPackage - public; give it to whoever will add you. Use it once.
- *   secrets    - PRIVATE; store it encrypted until you have joined. */
-async function createKeyPackage(who, { lifetimeSeconds = 90 * 86400 } = {}) {
+ *   secrets    - private keys, encrypted under storageKey; keep until you have joined. */
+async function createKeyPackage(who, storageKey, { lifetimeSeconds = 90 * 86400 } = {}) {
+  checkStorageKey(storageKey);
   const { identity, signatureKey, signaturePriv } =
     who instanceof Identity ? who : await createIdentity(who);
   const signature = { pub: signatureKey, priv: signaturePriv };
@@ -599,8 +614,8 @@ async function createKeyPackage(who, { lifetimeSeconds = 90 * 86400 } = {}) {
   const kp = { version: 1, cipherSuite: SUITE, initKey: init.pub, leafNode, extensions: [] };
   kp.signature = await signWithLabel(signature.priv, 'KeyPackageTBS', KeyPackageContent.write(kp));
   const keyPackage = MLSMessage.write({ version: 1, wireFormat: 5, keyPackage: kp });
-  const secrets = KeyPackageSecrets.write({ format: SECRETS_FORMAT, initPriv: init.priv,
-    encryptionPriv: encryption.priv, signaturePriv: signature.priv, keyPackage });
+  const secrets = await sealSecrets({ initPriv: init.priv, encryptionPriv: encryption.priv,
+    signaturePriv: signature.priv, keyPackage }, storageKey);
   return { keyPackage, secrets };
 }
 
@@ -1392,8 +1407,10 @@ class Group {
   }
 }
 
-function openSecrets(blob) {
-  const s = decode(KeyPackageSecrets, blob);
+async function openSecrets(blob, storageKey) {
+  const plain = await unsealBytes('key package secrets', storageKey, blob);
+  const s = decode(KeyPackageSecrets, plain);
+  wipe(plain); // the decoded fields are copies
   if (s.format !== SECRETS_FORMAT) throw new Error('unknown secrets format');
   return { ...s, kp: decode(MLSMessage, s.keyPackage).keyPackage };
 }
@@ -1405,9 +1422,9 @@ async function loadGroup(blob, key) {
 }
 
 // me: what createKeyPackage() returned
-async function createGroup(groupId, me) {
+async function createGroup(groupId, me, storageKey) {
   if (typeof groupId === 'string') groupId = utf8(groupId);
-  const s = openSecrets(me.secrets);
+  const s = await openSecrets(me.secrets, storageKey);
   const t = [{ nodeType: 1, leafNode: s.kp.leafNode }];
   const context = { version: 1, cipherSuite: SUITE, groupId, epoch: 0n, treeHash: await treeHash(t),
     confirmedTranscriptHash: empty, extensions: [] };
@@ -1422,11 +1439,11 @@ async function createGroup(groupId, me) {
 
 /* Join from a Welcome blob. Afterwards check members(): a valid Welcome proves who is in the
  * group only as far as you trust those identities. */
-async function joinGroup(welcomeBytes, me, { ratchetTree, psks = [] } = {}) {
+async function joinGroup(welcomeBytes, me, storageKey, { ratchetTree, psks = [] } = {}) {
   const msg = decode(MLSMessage, welcomeBytes);
   if (msg.version !== 1 || msg.wireFormat !== 3 || msg.welcome.cipherSuite !== SUITE)
     throw new Error('not a welcome we can use');
-  const s = openSecrets(me.secrets), { welcome } = msg;
+  const s = await openSecrets(me.secrets, storageKey), { welcome } = msg;
   const ref = await refOfKeyPackage(s.kp);
   const entry = welcome.secrets.find(e => equal(e.newMember, ref));
   if (!entry) throw new Error('this welcome is not for that key package');
@@ -1483,7 +1500,7 @@ return {
   createIdentity, loadIdentity, loadGroup, Identity,
   // exposed for tests while sketching
   internal: {
-    codecs: { ...codecs, KeyPackageSecrets }, decode, pskSecretFrom,
+    codecs: { ...codecs, KeyPackageSecrets }, sealSecrets, openSecrets, decode, pskSecretFrom,
     resolution, treeHash, validateTree, encodeRatchetTree, decodeRatchetTree, addLeaf, updateLeaf,
     removeLeaf, nodeKeys, createUpdatePath, mergeUpdatePath, processUpdatePath,
     concat, vec, u16, u32, u64, Reader, varint, hash, refHash, expandWithLabel, deriveSecret,

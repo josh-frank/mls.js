@@ -11,11 +11,12 @@ const mls = require('./mls.js');
 const m = mls.internal;
 
 /* ---------- helpers ---------- */
+const KEY = new Uint8Array(32).fill(7); // storage key
 async function pair() {
-  const a = await mls.createKeyPackage('alice'), b = await mls.createKeyPackage('bob');
-  const start = await mls.createGroup('g', a);
+  const a = await mls.createKeyPackage('alice', KEY), b = await mls.createKeyPackage('bob', KEY);
+  const start = await mls.createGroup('g', a, KEY);
   const step = await start.commit({ add: [b.keyPackage] });
-  return { alice: step.group, bob: await mls.joinGroup(step.welcome, b), bobKeys: b };
+  return { alice: step.group, bob: await mls.joinGroup(step.welcome, b, KEY), bobKeys: b };
 }
 // sends a proposal from one member to another; returns the receiver's new group
 async function propose(from, to, proposal) {
@@ -39,8 +40,8 @@ const WEAK = new Uint8Array(32); // a low-order X25519 point
 
 // a correctly signed key package with one weak public key
 async function weakKeyPackage(field) {
-  const made = await mls.createKeyPackage('mallory');
-  const { signaturePriv } = m.decode(m.codecs.KeyPackageSecrets, made.secrets);
+  const made = await mls.createKeyPackage('mallory', KEY);
+  const { signaturePriv } = await m.openSecrets(made.secrets, KEY);
   const msg = m.decode(m.codecs.MLSMessage, made.keyPackage), kp = msg.keyPackage;
   if (field === 'initKey') kp.initKey = WEAK;
   else kp.leafNode.encryptionKey = WEAK;
@@ -87,7 +88,7 @@ for (const field of ['initKey', 'encryptionKey'])
 
 test('a pending Update with a weak key does not block commit()', async () => {
   const { alice, bob, bobKeys } = await pair();
-  const { signaturePriv } = m.decode(m.codecs.KeyPackageSecrets, bobKeys.secrets);
+  const { signaturePriv } = await m.openSecrets(bobKeys.secrets, KEY);
   const { notBefore, notAfter, signature, ...old } = bob.tree[2].leafNode;
   const leafNode = { ...old, encryptionKey: WEAK, leafNodeSource: 2 };
   // an Update signature also covers the group id and leaf index
@@ -131,15 +132,15 @@ test('the application can refuse a commit', async () => {
 
 // alice, bob and mallory in one group; welcome lets a test join bob again from the same epoch
 async function trio() {
-  const [a, b, c] = await Promise.all(['alice', 'bob', 'mallory'].map(n => mls.createKeyPackage(n)));
-  const step = await (await mls.createGroup('g', a)).commit({ add: [b.keyPackage, c.keyPackage] });
-  return { alice: step.group, bob: await mls.joinGroup(step.welcome, b),
-    mallory: await mls.joinGroup(step.welcome, c), welcome: step.welcome, bobKeys: b };
+  const [a, b, c] = await Promise.all(['alice', 'bob', 'mallory'].map(n => mls.createKeyPackage(n, KEY)));
+  const step = await (await mls.createGroup('g', a, KEY)).commit({ add: [b.keyPackage, c.keyPackage] });
+  return { alice: step.group, bob: await mls.joinGroup(step.welcome, b, KEY),
+    mallory: await mls.joinGroup(step.welcome, c, KEY), welcome: step.welcome, bobKeys: b };
 }
 
 test("commit() includes another member's proposal only if approved", async () => {
   const { alice, mallory } = await trio();
-  const eve = await mls.createKeyPackage('eve');
+  const eve = await mls.createKeyPackage('eve', KEY);
   const { keyPackage } = m.decode(m.codecs.MLSMessage, eve.keyPackage);
   const content = mallory._content(2, { proposal: { proposalType: 1, keyPackage } });
   const seen = await alice.process(await mallory._protect(content, await mallory._sign(content)));
@@ -160,18 +161,18 @@ test('an identity change is refused unless approved', async () => {
   assert.strictEqual(asked.changed.length, 1);
   assert.strictEqual(asked.committer, mallory.leafIndex);
   // bob's message key is used up, so try the default on a fresh join
-  await assert.rejects((await mls.joinGroup(welcome, bobKeys)).process(commit), /rejected by application/);
+  await assert.rejects((await mls.joinGroup(welcome, bobKeys, KEY)).process(commit), /rejected by application/);
 });
 
 /* ---------- identity and persistence ---------- */
-const KEY = new Uint8Array(32).fill(7), OTHER_KEY = new Uint8Array(32).fill(8);
+const OTHER_KEY = new Uint8Array(32).fill(8);
 const text = s => new TextEncoder().encode(s);
 
 test('an identity keeps its signature key across key packages and reloads', async () => {
   const alice = await mls.createIdentity('alice');
   const again = await mls.loadIdentity(await alice.save(KEY), KEY);
   const [one, two] = await Promise.all([alice, again].map(async who =>
-    m.decode(m.codecs.MLSMessage, (await mls.createKeyPackage(who)).keyPackage).keyPackage));
+    m.decode(m.codecs.MLSMessage, (await mls.createKeyPackage(who, KEY)).keyPackage).keyPackage));
   assert.deepStrictEqual(one.leafNode.signatureKey, two.leafNode.signatureKey);
   assert.notDeepStrictEqual(one.initKey, two.initKey);
   assert.notDeepStrictEqual(one.leafNode.encryptionKey, two.leafNode.encryptionKey);
@@ -238,6 +239,15 @@ test('an old epoch cannot overwrite a newer one', async () => {
   await group.flush();
   await assert.rejects(alice.encrypt(text('late')), /newer epoch/);
   assert.strictEqual((await mls.loadGroup(stored, KEY)).epoch, group.epoch);
+});
+
+test('key package secrets need the storage key', async () => {
+  await assert.rejects(mls.createKeyPackage('alice'), /32 bytes/);
+  const me = await mls.createKeyPackage('alice', KEY);
+  await assert.rejects(mls.createGroup('g', me), /32 bytes/);
+  await assert.rejects(mls.createGroup('g', me, OTHER_KEY), /wrong storage key/);
+  const { signaturePriv } = await m.openSecrets(me.secrets, KEY);
+  assert.strictEqual(Buffer.from(me.secrets).indexOf(Buffer.from(signaturePriv)), -1);
 });
 
 /* ---------- the existing suites ---------- */
