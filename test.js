@@ -250,6 +250,33 @@ test('key package secrets need the storage key', async () => {
   assert.strictEqual(Buffer.from(me.secrets).indexOf(Buffer.from(signaturePriv)), -1);
 });
 
+/* ---------- leaf checks ---------- */
+const badLeaves = {
+  'no protocol version': leaf => ({ capabilities: { ...leaf.capabilities, versions: [] } }),
+  'no ciphersuite': leaf => ({ capabilities: { ...leaf.capabilities, cipherSuites: [] } }),
+  'an unlisted extension': () => ({ extensions: [{ extensionType: 10, extensionData: new Uint8Array(0) }] }),
+  // encodes as an empty list, but gets past the sender's own checks
+  'no support for the credential in use': leaf => ({ capabilities:
+    { ...leaf.capabilities, credentials: Object.assign([], { includes: () => true }) } }),
+};
+for (const [name, change] of Object.entries(badLeaves))
+  test('a commit path leaf with ' + name + ' is refused', async () => {
+    const { bob, mallory } = await trio();
+    const x = mallory.leafIndex * 2, leaf = mallory.tree[x].leafNode;
+    mallory.tree[x] = { nodeType: 1, leafNode: { ...leaf, ...change(leaf) } };
+    const { commit } = await mallory.commit();
+    await assert.rejects(bob.process(commit), /invalid (leaf node|group)/);
+  });
+
+test('a new member refuses a tree with a bad leaf', async () => {
+  const { alice } = await pair();
+  const leaf = alice.tree[0].leafNode;
+  alice.tree[0] = { nodeType: 1, leafNode: { ...leaf, capabilities: { ...leaf.capabilities, versions: [] } } };
+  const carol = await mls.createKeyPackage('carol', KEY);
+  const { welcome } = await alice.commit({ add: [carol.keyPackage] });
+  await assert.rejects(mls.joinGroup(welcome, carol, KEY), /invalid leaf node/);
+});
+
 /* ---------- the existing suites ---------- */
 // they require('../mls.js'), so run each as if it lived in test/
 for (const file of ['vectors.js', 'hostile.js'])

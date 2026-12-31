@@ -627,6 +627,33 @@ async function readKeyPackage(bytes, { now = Math.floor(Date.now() / 1000) } = {
   if (msg.version !== 1 || msg.wireFormat !== 5) fail('not an MLS 1.0 key package');
   return checkKeyPackage(msg.keyPackage, now);
 }
+// what a leaf must satisfy on its own, however it reaches the tree (7.3)
+function checkLeaf(leaf) {
+  const fail = why => { throw new Error('invalid leaf node: ' + why); };
+  const caps = leaf.capabilities;
+  if (!caps.versions.includes(1) || !caps.cipherSuites.includes(SUITE) ||
+      !caps.credentials.includes(leaf.credential.credentialType)) fail('capabilities do not match');
+  const extTypes = leaf.extensions.map(e => e.extensionType);
+  if (new Set(extTypes).size !== extTypes.length ||
+      extTypes.some(t => t > 5 && !caps.extensions.includes(t))) fail('bad leaf extensions');
+}
+
+// what the leaves must satisfy together and with the group's extensions
+function checkCapabilities(t, extensions) {
+  const fail = why => { throw new Error('invalid group: ' + why); };
+  const members = t.filter((node, x) => node && x % 2 === 0).map(node => node.leafNode);
+  const required = extensions.find(e => e.extensionType === 3);
+  const need = required ? decode(RequiredCapabilities, required.extensionData)
+    : { extensions: [], proposals: [], credentials: [] };
+  const credentials = new Set([...need.credentials, ...members.map(m => m.credential.credentialType)]);
+  const wantedExtensions = [...need.extensions, ...extensions.map(e => e.extensionType)].filter(x => x > 5);
+  for (const { capabilities } of members) {
+    if (![...credentials].every(c => capabilities.credentials.includes(c))) fail('unsupported credential type');
+    if (!wantedExtensions.every(x => capabilities.extensions.includes(x))) fail('unsupported extension');
+    if (!need.proposals.every(p => p <= 7 || capabilities.proposals.includes(p))) fail('unsupported proposal type');
+  }
+}
+
 async function checkKeyPackage(kp, now) {
   const fail = why => { throw new Error('invalid key package: ' + why); };
   const leaf = kp.leafNode;
@@ -637,12 +664,7 @@ async function checkKeyPackage(kp, now) {
   if (equal(kp.initKey, leaf.encryptionKey)) fail('init key reuses encryption key');
   await checkPublicKey(kp.initKey);
   await checkPublicKey(leaf.encryptionKey);
-  const caps = leaf.capabilities;
-  if (!caps.versions.includes(1) || !caps.cipherSuites.includes(SUITE) ||
-      !caps.credentials.includes(leaf.credential.credentialType)) fail('capabilities do not match');
-  const extTypes = leaf.extensions.map(e => e.extensionType);
-  if (new Set(extTypes).size !== extTypes.length ||
-      extTypes.some(t => t > 5 && !caps.extensions.includes(t))) fail('bad leaf extensions');
+  checkLeaf(leaf);
   if (!await verifyWithLabel(leaf.signatureKey, 'LeafNodeTBS', LeafNodeContent.write(leaf), leaf.signature))
     fail('bad leaf signature');
   if (!await verifyWithLabel(leaf.signatureKey, 'KeyPackageTBS', KeyPackageContent.write(kp), kp.signature))
@@ -740,6 +762,7 @@ async function validateTree(t, groupId) {
     await checkPublicKey(publicKeyOf(node));
     if (node.nodeType === 1) {
       const leaf = node.leafNode;
+      checkLeaf(leaf);
       unique(signatureKeys, leaf.signatureKey);
       if (!await verifyWithLabel(leaf.signatureKey, 'LeafNodeTBS', leafTBS(leaf, groupId, x / 2), leaf.signature))
         fail('bad leaf signature at leaf ' + x / 2);
@@ -880,6 +903,7 @@ async function mergeUpdatePath(t, sender, updatePath, groupId) {
   const { leafNode, nodes } = updatePath;
   if (nodes.length !== filteredDirectPath(t, sender).length) fail('wrong length');
   if (leafNode.leafNodeSource !== 3) fail('wrong leaf node source');
+  checkLeaf(leafNode);
   if (!await verifyWithLabel(leafNode.signatureKey, 'LeafNodeTBS', leafTBS(leafNode, groupId, sender), leafNode.signature))
     fail('bad leaf signature');
   const newKeys = [leafNode.encryptionKey, ...nodes.map(node => node.encryptionKey)];
@@ -947,6 +971,7 @@ async function applyProposals({ tree: t, items, committer, groupId, extensions =
         const leaf = proposal.leafNode;
         if (sender === committer) fail('committer sent an Update');
         if (leaf.leafNodeSource !== 2) fail('Update has wrong leaf node source');
+        checkLeaf(leaf);
         if (leaf.encryptionKey.length !== 32 || equal(leaf.encryptionKey, t[sender * 2].leafNode.encryptionKey))
           fail('Update must bring a new encryption key');
         await checkPublicKey(leaf.encryptionKey);
@@ -1002,16 +1027,7 @@ async function applyProposals({ tree: t, items, committer, groupId, extensions =
   if (signatureKeys.size !== members.length) fail('same client twice');
   const encryptionKeys = out.filter(Boolean).map(node => publicKeyOf(node).join());
   if (new Set(encryptionKeys).size !== encryptionKeys.length) fail('duplicate encryption key');
-  const required = newExtensions.find(e => e.extensionType === 3);
-  const need = required ? decode(RequiredCapabilities, required.extensionData)
-    : { extensions: [], proposals: [], credentials: [] };
-  const credentials = new Set([...need.credentials, ...members.map(m => m.credential.credentialType)]);
-  const wantedExtensions = [...need.extensions, ...extensionTypes].filter(x => x > 5);
-  for (const { capabilities } of members) {
-    if (![...credentials].every(c => capabilities.credentials.includes(c))) fail('unsupported credential type');
-    if (!wantedExtensions.every(x => capabilities.extensions.includes(x))) fail('unsupported extension');
-    if (!need.proposals.every(p => p <= 7 || capabilities.proposals.includes(p))) fail('unsupported proposal type');
-  }
+  checkCapabilities(out, newExtensions);
 
   return { tree: out, addedLeaves, extensions: newExtensions, psks: of(4).map(i => i.proposal.psk),
     reinit: of(5).length ? of(5)[0].proposal : null,
@@ -1285,6 +1301,8 @@ class Group {
         updatePath: commit.path, privateKeys, addedLeaves: applied.addedLeaves,
         groupContext: { ...this.context, epoch, extensions: applied.extensions } });
       ({ tree: newTree, privateKeys, commitSecret } = result);
+      // the committer's new leaf wasn't there when the proposals were checked
+      checkCapabilities(newTree, applied.extensions);
       wipe(result.pathSecret);
     }
     const psks = await findPsks(applied.psks, external, this);
@@ -1468,6 +1486,7 @@ async function joinGroup(welcomeBytes, me, storageKey, { ratchetTree, psks = [] 
     GroupInfoContent.write(info), info.signature)) throw new Error('bad group info signature');
   if (!equal(await treeHash(t), context.treeHash)) throw new Error('tree does not match group');
   await validateTree(t, context.groupId);
+  checkCapabilities(t, context.extensions);
   const mine = LeafNode.write(s.kp.leafNode);
   const at = t.findIndex((node, x) => node && x % 2 === 0 && equal(LeafNode.write(node.leafNode), mine));
   if (at < 0) throw new Error('we are not in the tree');
