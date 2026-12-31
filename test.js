@@ -129,6 +129,40 @@ test('the application can refuse a commit', async () => {
   await assert.rejects(bob.process(step.commit, { approve: () => false }));
 });
 
+// alice, bob and mallory in one group; welcome lets a test join bob again from the same epoch
+async function trio() {
+  const [a, b, c] = await Promise.all(['alice', 'bob', 'mallory'].map(n => mls.createKeyPackage(n)));
+  const step = await (await mls.createGroup('g', a)).commit({ add: [b.keyPackage, c.keyPackage] });
+  return { alice: step.group, bob: await mls.joinGroup(step.welcome, b),
+    mallory: await mls.joinGroup(step.welcome, c), welcome: step.welcome, bobKeys: b };
+}
+
+test("commit() includes another member's proposal only if approved", async () => {
+  const { alice, mallory } = await trio();
+  const eve = await mls.createKeyPackage('eve');
+  const { keyPackage } = m.decode(m.codecs.MLSMessage, eve.keyPackage);
+  const content = mallory._content(2, { proposal: { proposalType: 1, keyPackage } });
+  const seen = await alice.process(await mallory._protect(content, await mallory._sign(content)));
+  assert.strictEqual(seen.sender, mallory.leafIndex);
+  assert.strictEqual((await alice.commit()).welcome, null);
+  assert.ok((await alice.commit({ approve: c => c.added.length === 1 })).welcome);
+});
+
+test('an identity change is refused unless approved', async () => {
+  const { bob, mallory, welcome, bobKeys } = await trio();
+  const x = mallory.leafIndex * 2, leaf = mallory.tree[x].leafNode;
+  mallory.tree[x] = { nodeType: 1, leafNode: { ...leaf,
+    credential: { credentialType: 1, identity: new TextEncoder().encode('alice') } } };
+  const { commit } = await mallory.commit();
+  let asked;
+  await assert.rejects(bob.process(commit, { approve: c => { asked = c; return false; } }),
+    /rejected by application/);
+  assert.strictEqual(asked.changed.length, 1);
+  assert.strictEqual(asked.committer, mallory.leafIndex);
+  // bob's message key is used up, so try the default on a fresh join
+  await assert.rejects((await mls.joinGroup(welcome, bobKeys)).process(commit), /rejected by application/);
+});
+
 /* ---------- the existing suites ---------- */
 // they require('../mls.js'), so run each as if it lived in test/
 for (const file of ['vectors.js', 'hostile.js'])
