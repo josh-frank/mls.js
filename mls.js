@@ -45,6 +45,8 @@ function varint(n) {
 }
 const vec = bytes => concat(varint(bytes.length), bytes); // opaque<V>
 
+const equal = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+
 class Reader {
   constructor(bytes) { this.b = bytes; this.i = 0; }
   take(n) {
@@ -246,9 +248,225 @@ async function senderDataKey(senderDataSecret, ciphertext) {
   };
 }
 
+/* ---------- message structs ----------
+ * A codec is { write(value) -> bytes, read(Reader) -> value }. Decoded bytes are copies. */
+const codec = (write, read) => ({ write, read });
+const int = size => codec(v => uint(v, size), r => r.uint(size));
+const U8 = int(1), U16 = int(2), U32 = int(4);
+const U64 = codec(u64, r => r.take(8).reduce((v, x) => (v << 8n) | BigInt(x), 0n)); // BigInt
+const BYTES = codec(vec, r => new Uint8Array(r.vec()));
+const list = item => codec(
+  values => vec(concat(...values.map(item.write))),
+  r => {
+    const inner = new Reader(r.vec()), out = [];
+    while (inner.i < inner.b.length) out.push(item.read(inner));
+    return out;
+  });
+const optional = item => codec(
+  v => v == null ? u8(0) : concat(u8(1), item.write(v)),
+  r => {
+    const present = r.uint(1);
+    if (present > 1) throw new Error('bad optional marker');
+    return present ? item.read(r) : null;
+  });
+// fields are [name, codec] pairs, in wire order
+const struct = (...fields) => codec(
+  v => concat(...fields.map(([name, c]) => c.write(v[name]))),
+  r => {
+    const out = {};
+    for (const [name, c] of fields) out[name] = c.read(r);
+    return out;
+  });
+// a tag followed by fields that depend on it; the tag lands in out[key]
+const select = (key, tag, cases) => {
+  const pick = t => {
+    if (!Object.prototype.hasOwnProperty.call(cases, t)) throw new Error('unsupported ' + key + ': ' + t);
+    return cases[t];
+  };
+  return codec(
+    v => concat(tag.write(v[key]), pick(v[key]).write(v)),
+    r => { const t = tag.read(r); return { [key]: t, ...pick(t).read(r) }; });
+};
+const join = (...parts) => codec(
+  v => concat(...parts.map(p => p.write(v))),
+  r => Object.assign({}, ...parts.map(p => p.read(r))));
+
+const Extension = struct(['extensionType', U16], ['extensionData', BYTES]);
+const Extensions = list(Extension);
+const Credential = select('credentialType', U16, {
+  1: struct(['identity', BYTES]),                                  // basic
+  2: struct(['certificates', list(BYTES)]),                        // x509
+});
+const Capabilities = struct(['versions', list(U16)], ['cipherSuites', list(U16)],
+  ['extensions', list(U16)], ['proposals', list(U16)], ['credentials', list(U16)]);
+const leafFields = [['encryptionKey', BYTES], ['signatureKey', BYTES], ['credential', Credential],
+  ['capabilities', Capabilities]];
+const LeafSource = select('leafNodeSource', U8, {
+  1: struct(['notBefore', U64], ['notAfter', U64]),                // key_package
+  2: struct(),                                                     // update
+  3: struct(['parentHash', BYTES]),                                // commit
+});
+const LeafNodeContent = join(struct(...leafFields), LeafSource, struct(['extensions', Extensions]));
+const LeafNode = join(LeafNodeContent, struct(['signature', BYTES]));
+
+const keyPackageFields = [['version', U16], ['cipherSuite', U16], ['initKey', BYTES],
+  ['leafNode', LeafNode], ['extensions', Extensions]];
+const KeyPackageContent = struct(...keyPackageFields);
+const KeyPackage = struct(...keyPackageFields, ['signature', BYTES]);
+
+const ParentNode = struct(['encryptionKey', BYTES], ['parentHash', BYTES], ['unmergedLeaves', list(U32)]);
+const Node = select('nodeType', U8, {
+  1: struct(['leafNode', LeafNode]),
+  2: struct(['parentNode', ParentNode]),
+});
+const RatchetTree = list(optional(Node));
+
+const PreSharedKeyID = join(
+  select('pskType', U8, {
+    1: struct(['pskId', BYTES]),
+    2: struct(['usage', U8], ['pskGroupId', BYTES], ['pskEpoch', U64]),
+  }),
+  struct(['pskNonce', BYTES]));
+
+const Add = struct(['keyPackage', KeyPackage]);
+const Update = struct(['leafNode', LeafNode]);
+const Remove = struct(['removed', U32]);
+const PreSharedKey = struct(['psk', PreSharedKeyID]);
+const ReInit = struct(['groupId', BYTES], ['version', U16], ['cipherSuite', U16], ['extensions', Extensions]);
+const ExternalInit = struct(['kemOutput', BYTES]);
+const GroupContextExtensions = struct(['extensions', Extensions]);
+const Proposal = select('proposalType', U16, {
+  1: Add, 2: Update, 3: Remove, 4: PreSharedKey, 5: ReInit, 6: ExternalInit, 7: GroupContextExtensions,
+});
+const ProposalOrRef = select('type', U8, {
+  1: struct(['proposal', Proposal]),
+  2: struct(['reference', BYTES]),
+});
+const HPKECiphertext = struct(['kemOutput', BYTES], ['ciphertext', BYTES]);
+const UpdatePathNode = struct(['encryptionKey', BYTES], ['encryptedPathSecret', list(HPKECiphertext)]);
+const UpdatePath = struct(['leafNode', LeafNode], ['nodes', list(UpdatePathNode)]);
+const Commit = struct(['proposals', list(ProposalOrRef)], ['path', optional(UpdatePath)]);
+
+const GroupContext = struct(['version', U16], ['cipherSuite', U16], ['groupId', BYTES], ['epoch', U64],
+  ['treeHash', BYTES], ['confirmedTranscriptHash', BYTES], ['extensions', Extensions]);
+const GroupInfo = struct(['groupContext', GroupContext], ['extensions', Extensions],
+  ['confirmationTag', BYTES], ['signer', U32], ['signature', BYTES]);
+const GroupSecrets = struct(['joinerSecret', BYTES],
+  ['pathSecret', optional(struct(['pathSecret', BYTES]))], ['psks', list(PreSharedKeyID)]);
+const EncryptedGroupSecrets = struct(['newMember', BYTES], ['encryptedGroupSecrets', HPKECiphertext]);
+const Welcome = struct(['cipherSuite', U16], ['secrets', list(EncryptedGroupSecrets)],
+  ['encryptedGroupInfo', BYTES]);
+
+const Sender = select('senderType', U8, {
+  1: struct(['leafIndex', U32]),
+  2: struct(['senderIndex', U32]),
+  3: struct(),                                                     // new_member_proposal
+  4: struct(),                                                     // new_member_commit
+});
+const FramedContent = join(
+  struct(['groupId', BYTES], ['epoch', U64], ['sender', Sender], ['authenticatedData', BYTES]),
+  select('contentType', U8, {
+    1: struct(['applicationData', BYTES]),
+    2: struct(['proposal', Proposal]),
+    3: struct(['commit', Commit]),
+  }));
+// which trailing fields exist depends on the content, so this one is written by hand
+const PublicMessage = codec(
+  m => concat(FramedContent.write(m.content), vec(m.signature),
+    m.content.contentType === 3 ? vec(m.confirmationTag) : empty,
+    m.content.sender.senderType === 1 ? vec(m.membershipTag) : empty),
+  r => {
+    const content = FramedContent.read(r), m = { content, signature: BYTES.read(r) };
+    if (content.contentType === 3) m.confirmationTag = BYTES.read(r);
+    if (content.sender.senderType === 1) m.membershipTag = BYTES.read(r);
+    return m;
+  });
+const PrivateMessage = struct(['groupId', BYTES], ['epoch', U64], ['contentType', U8],
+  ['authenticatedData', BYTES], ['encryptedSenderData', BYTES], ['ciphertext', BYTES]);
+const MLSMessage = join(
+  struct(['version', U16]),
+  select('wireFormat', U16, {
+    1: struct(['publicMessage', PublicMessage]),
+    2: struct(['privateMessage', PrivateMessage]),
+    3: struct(['welcome', Welcome]),
+    4: struct(['groupInfo', GroupInfo]),
+    5: struct(['keyPackage', KeyPackage]),
+  }));
+
+const codecs = {
+  MLSMessage, KeyPackage, LeafNode, RatchetTree, GroupSecrets, Add, Update, Remove, PreSharedKey,
+  ReInit, ExternalInit, GroupContextExtensions, Commit, GroupContext, GroupInfo, Welcome,
+};
+function decode(c, bytes) {
+  const r = new Reader(bytes), value = c.read(r);
+  r.end();
+  return value;
+}
+
+/* ---------- key packages (section 10) ---------- */
+async function generateKeys(name, usages) {
+  const pair = await subtle.generateKey({ name }, true, usages);
+  return {
+    pub: new Uint8Array(await subtle.exportKey('raw', pair.publicKey)),
+    priv: new Uint8Array(await subtle.exportKey('pkcs8', pair.privateKey)).slice(-32),
+  };
+}
+const SECRETS_FORMAT = 1;
+const KeyPackageSecrets = struct(['format', U8], ['initPriv', BYTES], ['encryptionPriv', BYTES],
+  ['signaturePriv', BYTES], ['keyPackage', BYTES]);
+
+/* identity: string or bytes. Resolves to two blobs:
+ *   keyPackage - public; give it to whoever will add you. Use it once.
+ *   secrets    - PRIVATE; store it encrypted until you have joined. */
+async function createKeyPackage(identity, { lifetimeSeconds = 90 * 86400 } = {}) {
+  if (typeof identity === 'string') identity = utf8(identity);
+  if (!(identity instanceof Uint8Array)) throw new TypeError('identity must be a string or bytes');
+  const signature = await generateKeys('Ed25519', ['sign', 'verify']);
+  const encryption = await generateKeys('X25519', ['deriveBits']);
+  const init = await generateKeys('X25519', ['deriveBits']);
+  const now = Math.floor(Date.now() / 1000);
+  const leafNode = {
+    encryptionKey: encryption.pub, signatureKey: signature.pub,
+    credential: { credentialType: 1, identity },
+    capabilities: { versions: [1], cipherSuites: [SUITE], extensions: [], proposals: [], credentials: [1] },
+    leafNodeSource: 1, notBefore: BigInt(now - 3600), notAfter: BigInt(now + lifetimeSeconds),
+    extensions: [],
+  };
+  leafNode.signature = await signWithLabel(signature.priv, 'LeafNodeTBS', LeafNodeContent.write(leafNode));
+  const kp = { version: 1, cipherSuite: SUITE, initKey: init.pub, leafNode, extensions: [] };
+  kp.signature = await signWithLabel(signature.priv, 'KeyPackageTBS', KeyPackageContent.write(kp));
+  const keyPackage = MLSMessage.write({ version: 1, wireFormat: 5, keyPackage: kp });
+  const secrets = KeyPackageSecrets.write({ format: SECRETS_FORMAT, initPriv: init.priv,
+    encryptionPriv: encryption.priv, signaturePriv: signature.priv, keyPackage });
+  return { keyPackage, secrets };
+}
+
+/* Checks a received key package and returns it decoded. It does NOT tell you that
+ * the identity is who it claims to be: that is your application's job. */
+async function readKeyPackage(bytes, { now = Math.floor(Date.now() / 1000) } = {}) {
+  const msg = decode(MLSMessage, bytes);
+  const fail = why => { throw new Error('invalid key package: ' + why); };
+  if (msg.version !== 1 || msg.wireFormat !== 5) fail('not an MLS 1.0 key package');
+  const kp = msg.keyPackage, leaf = kp.leafNode;
+  if (kp.version !== 1 || kp.cipherSuite !== SUITE) fail('unsupported version or ciphersuite');
+  if (leaf.leafNodeSource !== 1) fail('wrong leaf node source');
+  if (BigInt(now) < leaf.notBefore || BigInt(now) > leaf.notAfter) fail('outside its lifetime');
+  if (equal(kp.initKey, leaf.encryptionKey)) fail('init key reuses encryption key');
+  const caps = leaf.capabilities;
+  if (!caps.versions.includes(1) || !caps.cipherSuites.includes(SUITE) ||
+      !caps.credentials.includes(leaf.credential.credentialType)) fail('capabilities do not match');
+  const extTypes = leaf.extensions.map(e => e.extensionType);
+  if (new Set(extTypes).size !== extTypes.length ||
+      extTypes.some(t => t > 5 && !caps.extensions.includes(t))) fail('bad leaf extensions');
+  if (!await verifyWithLabel(leaf.signatureKey, 'LeafNodeTBS', LeafNodeContent.write(leaf), leaf.signature))
+    fail('bad leaf signature');
+  if (!await verifyWithLabel(leaf.signatureKey, 'KeyPackageTBS', KeyPackageContent.write(kp), kp.signature))
+    fail('bad signature');
+  return kp;
+}
+
 /* ---------- public API: the shape we are aiming for ---------- */
 const todo = what => async () => { throw new Error('mls.js: ' + what + ' is not implemented yet'); };
-const createKeyPackage = todo('createKeyPackage');   // (identity) -> { keyPackage, privateKeys }
 const createGroup = todo('createGroup');             // (groupId, me) -> Group
 const joinGroup = todo('joinGroup');                 // (welcome, me) -> Group
 // Group (immutable; each call resolves to a NEW state):
@@ -257,9 +475,10 @@ const joinGroup = todo('joinGroup');                 // (welcome, me) -> Group
 //   encrypt(bytes)                  -> { group, message }
 
 return {
-  createKeyPackage, createGroup, joinGroup,
+  createKeyPackage, readKeyPackage, createGroup, joinGroup,
   // exposed for tests while sketching
   internal: {
+    codecs, decode,
     concat, vec, u16, u32, u64, Reader, varint, hash, refHash, expandWithLabel, deriveSecret,
     deriveTreeSecret, signWithLabel, verifyWithLabel, encryptWithLabel, decryptWithLabel,
     deriveKeyPair, x25519PublicKey, tree, encodeGroupContext, keySchedule, exportSecret,
