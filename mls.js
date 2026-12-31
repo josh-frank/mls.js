@@ -68,6 +68,9 @@ class Reader {
 }
 
 /* ---------- primitives ---------- */
+/* Best effort only: this zeroes our own buffers. JavaScript engines and WebCrypto may keep
+ * copies we cannot reach. */
+const wipe = (...buffers) => { for (const b of buffers) if (b) b.fill(0); };
 const hash = async data => new Uint8Array(await subtle.digest('SHA-256', data));
 
 async function hmac(key, data) {
@@ -81,9 +84,12 @@ async function expand(prk, info, length) {
   const out = new Uint8Array(length);
   let t = empty;
   for (let i = 1, at = 0; at < length; i++, at += NH) {
-    t = await hmac(prk, concat(t, info, u8(i)));
+    const input = concat(t, info, u8(i)), previous = t;
+    t = await hmac(prk, input);
+    wipe(input, previous);
     out.set(t.subarray(0, length - at), at);
   }
+  wipe(t);
   return out;
 }
 
@@ -96,9 +102,11 @@ async function aead(mode, key, nonce, aad, data) {
 const fromHex = h => Uint8Array.from(h.match(/../g) || [], x => parseInt(x, 16));
 const PKCS8_X25519 = fromHex('302e020100300506032b656e04220420');
 const PKCS8_ED25519 = fromHex('302e020100300506032b657004220420');
-function privateKey(prefix, raw, name, usages, extractable = false) {
+async function privateKey(prefix, raw, name, usages, extractable = false) {
   if (raw.length !== 32) throw new Error('private key must be 32 bytes');
-  return subtle.importKey('pkcs8', concat(prefix, raw), { name }, extractable, usages);
+  const wrapped = concat(prefix, raw);
+  try { return await subtle.importKey('pkcs8', wrapped, { name }, extractable, usages); }
+  finally { wipe(wrapped); }
 }
 
 async function x25519PublicKey(priv) {
@@ -125,21 +133,26 @@ const labeledExpand = (id, prk, label, info, len) =>
 async function deriveKeyPair(ikm) {
   const prk = await labeledExtract(KEM_ID, empty, 'dkp_prk', ikm);
   const priv = await labeledExpand(KEM_ID, prk, 'sk', empty, 32);
+  wipe(prk);
   return { priv, pub: await x25519PublicKey(priv) };
 }
 async function kemSecret(dhOut, kemContext) {
   const prk = await labeledExtract(KEM_ID, empty, 'eae_prk', dhOut);
-  return labeledExpand(KEM_ID, prk, 'shared_secret', kemContext, NH);
+  const shared = await labeledExpand(KEM_ID, prk, 'shared_secret', kemContext, NH);
+  wipe(prk, dhOut);
+  return shared;
 }
 async function hpkeContext(shared, info) {
   const ctx = concat(u8(0),
     await labeledExtract(HPKE_ID, empty, 'psk_id_hash', empty),
     await labeledExtract(HPKE_ID, empty, 'info_hash', info));
   const secret = await labeledExtract(HPKE_ID, shared, 'secret', empty);
-  return {
+  const out = {
     key: await labeledExpand(HPKE_ID, secret, 'key', ctx, NK),
     nonce: await labeledExpand(HPKE_ID, secret, 'base_nonce', ctx, NN),
   };
+  wipe(secret, shared);
+  return out;
 }
 async function hpkeSeal(pub, info, aad, plaintext) {
   const eph = await subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
@@ -148,13 +161,16 @@ async function hpkeSeal(pub, info, aad, plaintext) {
   const shared = new Uint8Array(await subtle.deriveBits({ name: 'X25519', public: pk }, eph.privateKey, 256));
   if (shared.every(b => b === 0)) throw new Error('invalid X25519 public key');
   const { key, nonce } = await hpkeContext(await kemSecret(shared, concat(kemOutput, pub)), info);
-  return { kemOutput, ciphertext: await aead('encrypt', key, nonce, aad, plaintext) };
+  const ciphertext = await aead('encrypt', key, nonce, aad, plaintext);
+  wipe(key, nonce);
+  return { kemOutput, ciphertext };
 }
 async function hpkeOpen(priv, kemOutput, info, aad, ciphertext) {
   const pub = await x25519PublicKey(priv);
   const shared = await kemSecret(await dh(priv, kemOutput), concat(kemOutput, pub));
   const { key, nonce } = await hpkeContext(shared, info);
-  return aead('decrypt', key, nonce, aad, ciphertext);
+  try { return await aead('decrypt', key, nonce, aad, ciphertext); }
+  finally { wipe(key, nonce); }
 }
 
 /* ---------- MLS labelled operations (RFC 9420 section 5) ---------- */
@@ -204,8 +220,8 @@ function encodeGroupContext(g) {
     vec(g.treeHash), vec(g.confirmedTranscriptHash), vec(g.extensions || empty));
 }
 async function keySchedule({ initSecret, commitSecret, pskSecret, groupContext }) {
-  const joinerSecret = await expandWithLabel(
-    await extract(initSecret, commitSecret), 'joiner', groupContext, NH);
+  const prk = await extract(initSecret, commitSecret);
+  const joinerSecret = await expandWithLabel(prk, 'joiner', groupContext, NH);
   const member = await extract(joinerSecret, pskSecret || new Uint8Array(NH));
   const epochSecret = await expandWithLabel(member, 'epoch', groupContext, NH);
   const out = { joinerSecret, welcomeSecret: await deriveSecret(member, 'welcome') };
@@ -215,30 +231,102 @@ async function keySchedule({ initSecret, commitSecret, pskSecret, groupContext }
     membershipKey: 'membership', resumptionPsk: 'resumption', epochAuthenticator: 'authentication',
   };
   for (const [name, l] of Object.entries(names)) out[name] = await deriveSecret(epochSecret, l);
+  wipe(prk, member, epochSecret);
   return out;
 }
 const exportSecret = async (exporterSecret, l, context, len) =>
   expandWithLabel(await deriveSecret(exporterSecret, l), 'exported', await hash(context), len);
 
 /* ---------- secret tree (section 9) ----------
- * Stateless, so it matches the vectors but gives NO forward secrecy yet.
- * The real one must cache ratchet state and delete secrets as it consumes them. */
-async function messageKey(encryptionSecret, nLeaves, leaf, type, generation) {
-  if (leaf < 0 || leaf >= nLeaves) throw new RangeError('no such leaf');
-  if (type !== 'handshake' && type !== 'application') throw new Error('bad ratchet type');
-  const target = leaf * 2;
-  let node = tree.root(nLeaves), secret = encryptionSecret;
-  while (node !== target) {
-    const goLeft = target < node;
-    secret = await expandWithLabel(secret, 'tree', utf8(goLeft ? 'left' : 'right'), NH);
-    node = goLeft ? tree.left(node) : tree.right(node);
+ * Holds one epoch's message keys. A secret is wiped once its successors exist, and each
+ * key can be used successfully only once. */
+const MAX_SKIP = 1000; // how far ahead, or how many out-of-order keys, per sender
+class SecretTree {
+  constructor(encryptionSecret, nLeaves) {
+    this.n = nLeaves;
+    this.nodes = new Map([[tree.root(nLeaves), encryptionSecret.slice()]]);
+    this.ratchets = new Map();
+    this.queue = Promise.resolve();
   }
-  secret = await expandWithLabel(secret, type, empty, NH);
-  for (let g = 0; g < generation; g++) secret = await deriveTreeSecret(secret, 'secret', g, NH);
-  return {
-    key: await deriveTreeSecret(secret, 'key', generation, NK),
-    nonce: await deriveTreeSecret(secret, 'nonce', generation, NN),
-  };
+  /* Calls fn(key, nonce). The key is consumed only if fn succeeds, so a forged message
+   * cannot burn it. Calls run one at a time. */
+  use(leaf, type, generation, fn) {
+    const run = this.queue.then(() => this._use(leaf, type, generation, fn));
+    this.queue = run.then(() => {}, () => {});
+    return run;
+  }
+  wipe() {
+    const run = this.queue.then(() => {
+      for (const s of this.nodes.values()) wipe(s);
+      for (const r of this.ratchets.values()) wipe(r.secret, ...[...r.skipped.values()].flatMap(k => [k.key, k.nonce]));
+      this.nodes.clear(); this.ratchets.clear(); this.n = 0;
+    });
+    this.queue = run;
+    return run;
+  }
+  async _leafRatchets(leaf) {
+    const target = leaf * 2;
+    let node = [...this.nodes.keys()].find(x => covers(x, target));
+    if (node === undefined) throw new Error('secret already deleted');
+    while (node !== target) {
+      const secret = this.nodes.get(node), l = tree.left(node), r = tree.right(node);
+      const left = await expandWithLabel(secret, 'tree', utf8('left'), NH);
+      const right = await expandWithLabel(secret, 'tree', utf8('right'), NH);
+      this.nodes.set(l, left).set(r, right).delete(node);
+      wipe(secret);
+      node = target < node ? l : r;
+    }
+    const secret = this.nodes.get(target);
+    for (const type of ['handshake', 'application'])
+      this.ratchets.set(leaf + type, { secret: await expandWithLabel(secret, type, empty, NH),
+        next: 0, skipped: new Map() });
+    this.nodes.delete(target);
+    wipe(secret);
+  }
+  async _use(leaf, type, generation, fn) {
+    if (!Number.isInteger(leaf) || leaf < 0 || leaf >= this.n) throw new RangeError('no such leaf');
+    if (type !== 'handshake' && type !== 'application') throw new Error('bad ratchet type');
+    if (!Number.isInteger(generation) || generation < 0 || generation >= 2 ** 32)
+      throw new RangeError('bad generation');
+    if (!this.ratchets.has(leaf + type)) await this._leafRatchets(leaf);
+    const ratchet = this.ratchets.get(leaf + type);
+    if (generation < ratchet.next) {
+      const old = ratchet.skipped.get(generation);
+      if (!old) throw new Error('message key already used or expired');
+      const result = await fn(old.key, old.nonce);
+      ratchet.skipped.delete(generation);
+      wipe(old.key, old.nonce);
+      return result;
+    }
+    if (generation - ratchet.next > MAX_SKIP) throw new Error('generation too far ahead');
+    // work on a copy; commit only if fn succeeds
+    const fresh = [];
+    let secret = ratchet.secret.slice();
+    for (let g = ratchet.next; g <= generation; g++) {
+      fresh.push([g, { key: await deriveTreeSecret(secret, 'key', g, NK),
+        nonce: await deriveTreeSecret(secret, 'nonce', g, NN) }]);
+      const previous = secret;
+      secret = await deriveTreeSecret(secret, 'secret', g, NH);
+      wipe(previous);
+    }
+    const [, wanted] = fresh.pop();
+    let result;
+    try { result = await fn(wanted.key, wanted.nonce); }
+    catch (e) {
+      wipe(secret, wanted.key, wanted.nonce, ...fresh.flatMap(([, k]) => [k.key, k.nonce]));
+      throw e;
+    }
+    wipe(ratchet.secret, wanted.key, wanted.nonce);
+    ratchet.secret = secret;
+    ratchet.next = generation + 1;
+    for (const [g, k] of fresh) ratchet.skipped.set(g, k);
+    for (const [g, k] of ratchet.skipped) { // oldest first
+      if (ratchet.skipped.size <= MAX_SKIP) break;
+      wipe(k.key, k.nonce);
+      ratchet.skipped.delete(g);
+    }
+    return result;
+  }
 }
 async function senderDataKey(senderDataSecret, ciphertext) {
   const sample = ciphertext.subarray(0, NH);
@@ -406,10 +494,10 @@ function decode(c, bytes) {
 /* ---------- key packages (section 10) ---------- */
 async function generateKeys(name, usages) {
   const pair = await subtle.generateKey({ name }, true, usages);
-  return {
-    pub: new Uint8Array(await subtle.exportKey('raw', pair.publicKey)),
-    priv: new Uint8Array(await subtle.exportKey('pkcs8', pair.privateKey)).slice(-32),
-  };
+  const pkcs8 = new Uint8Array(await subtle.exportKey('pkcs8', pair.privateKey));
+  const priv = pkcs8.slice(-32);
+  wipe(pkcs8);
+  return { pub: new Uint8Array(await subtle.exportKey('raw', pair.publicKey)), priv };
 }
 const SECRETS_FORMAT = 1;
 const KeyPackageSecrets = struct(['format', U8], ['initPriv', BYTES], ['encryptionPriv', BYTES],
@@ -447,10 +535,15 @@ async function readKeyPackage(bytes, { now = Math.floor(Date.now() / 1000) } = {
   const msg = decode(MLSMessage, bytes);
   const fail = why => { throw new Error('invalid key package: ' + why); };
   if (msg.version !== 1 || msg.wireFormat !== 5) fail('not an MLS 1.0 key package');
-  const kp = msg.keyPackage, leaf = kp.leafNode;
+  return checkKeyPackage(msg.keyPackage, now);
+}
+async function checkKeyPackage(kp, now) {
+  const fail = why => { throw new Error('invalid key package: ' + why); };
+  const leaf = kp.leafNode;
   if (kp.version !== 1 || kp.cipherSuite !== SUITE) fail('unsupported version or ciphersuite');
   if (leaf.leafNodeSource !== 1) fail('wrong leaf node source');
   if (BigInt(now) < leaf.notBefore || BigInt(now) > leaf.notAfter) fail('outside its lifetime');
+  if (kp.initKey.length !== 32 || leaf.encryptionKey.length !== 32) fail('bad public key length');
   if (equal(kp.initKey, leaf.encryptionKey)) fail('init key reuses encryption key');
   const caps = leaf.capabilities;
   if (!caps.versions.includes(1) || !caps.cipherSuites.includes(SUITE) ||
@@ -624,7 +717,10 @@ function removeLeaf(t, leaf) {
 
 /* ---------- TreeKEM (sections 7.4 to 7.6) ----------
  * `privateKeys` is a Map from node index to X25519 private key: what one member knows. */
-const nodeKeys = async pathSecret => deriveKeyPair(await deriveSecret(pathSecret, 'node'));
+async function nodeKeys(pathSecret) {
+  const nodeSecret = await deriveSecret(pathSecret, 'node');
+  try { return await deriveKeyPair(nodeSecret); } finally { wipe(nodeSecret); }
+}
 
 // writes the new public keys and parent hashes into a copy of the tree
 async function applyPath(t, sender, publicKeys) {
@@ -693,7 +789,11 @@ async function mergeUpdatePath(t, sender, updatePath, groupId) {
   if (leafNode.leafNodeSource !== 3) fail('wrong leaf node source');
   if (!await verifyWithLabel(leafNode.signatureKey, 'LeafNodeTBS', leafTBS(leafNode, groupId, sender), leafNode.signature))
     fail('bad leaf signature');
-  checkFresh(t, [leafNode.encryptionKey, ...nodes.map(node => node.encryptionKey)]);
+  const newKeys = [leafNode.encryptionKey, ...nodes.map(node => node.encryptionKey)];
+  if (newKeys.some(k => k.length !== 32)) fail('bad public key length');
+  checkFresh(t, newKeys);
+  if (t.some((node, x) => node && x % 2 === 0 && x !== sender * 2 &&
+      equal(node.leafNode.signatureKey, leafNode.signatureKey))) fail('signature key in use');
   const applied = await applyPath(t, sender, nodes.map(node => node.encryptionKey));
   if (!equal(applied.leafParentHash, leafNode.parentHash)) fail('parent hash mismatch');
   applied.tree[sender * 2] = { nodeType: 1, leafNode };
@@ -726,9 +826,101 @@ async function processUpdatePath({ tree: t, sender, receiver, updatePath, privat
     if (!equal(pair.pub, updatePath.nodes[i].encryptionKey))
       throw new Error('invalid update path: public key does not match path secret');
     known.set(path[i].node, pair.priv);
+    const previous = secret;
     secret = await deriveSecret(secret, 'path');
+    if (previous !== pathSecret) wipe(previous);
   }
   return { tree: newTree, privateKeys: known, pathSecret, commitSecret: secret };
+}
+
+/* ---------- which proposals a commit may carry (sections 12.1 to 12.4) ----------
+ * items: [{ proposal, sender }], sender being a member's leaf index; by-reference proposals
+ * already resolved. External commits and external senders are not supported yet: rejected.
+ * The application must still approve credentials and decide who may remove whom. */
+const RequiredCapabilities = struct(['extensions', list(U16)], ['proposals', list(U16)],
+  ['credentials', list(U16)]);
+
+async function applyProposals({ tree: t, items, committer, groupId, extensions = [],
+  now = Math.floor(Date.now() / 1000) }) {
+  const fail = why => { throw new Error('invalid commit: ' + why); };
+  checkMember(t, committer);
+  const touched = new Set(), psks = new Set(), of = type => items.filter(i => i.proposal.proposalType === type);
+  for (const { proposal, sender } of items) {
+    checkMember(t, sender);
+    switch (proposal.proposalType) {
+      case 1: await checkKeyPackage(proposal.keyPackage, now); break;
+      case 2: {
+        const leaf = proposal.leafNode;
+        if (sender === committer) fail('committer sent an Update');
+        if (leaf.leafNodeSource !== 2) fail('Update has wrong leaf node source');
+        if (leaf.encryptionKey.length !== 32 || equal(leaf.encryptionKey, t[sender * 2].leafNode.encryptionKey))
+          fail('Update must bring a new encryption key');
+        if (!await verifyWithLabel(leaf.signatureKey, 'LeafNodeTBS', leafTBS(leaf, groupId, sender), leaf.signature))
+          fail('bad Update signature');
+        break;
+      }
+      case 3:
+        checkMember(t, proposal.removed);
+        if (proposal.removed === committer) fail('committer removes itself');
+        break;
+      case 4: {
+        const psk = proposal.psk;
+        if (psk.pskNonce.length !== NH) fail('bad PSK nonce');
+        if (psk.pskType === 2 && psk.usage !== 1) fail('wrong resumption PSK usage');
+        const id = PreSharedKeyID.write({ ...psk, pskNonce: empty }).join();
+        if (psks.has(id)) fail('duplicate PSK');
+        psks.add(id);
+        break;
+      }
+      case 5:
+        if (items.length !== 1) fail('ReInit must be alone');
+        if (proposal.version < 1) fail('ReInit lowers the version');
+        break;
+      case 7: break;
+      default: fail('proposal type not allowed here');
+    }
+    if (proposal.proposalType === 2 || proposal.proposalType === 3) {
+      const leaf = proposal.proposalType === 2 ? sender : proposal.removed;
+      if (touched.has(leaf)) fail('two proposals for one member');
+      touched.add(leaf);
+    }
+  }
+  if (of(7).length > 1) fail('two GroupContextExtensions');
+  const newExtensions = of(7).length ? of(7)[0].proposal.extensions : extensions;
+  const extensionTypes = newExtensions.map(e => e.extensionType);
+  if (new Set(extensionTypes).size !== extensionTypes.length) fail('duplicate group extension');
+
+  // apply in the required order: updates, removes, adds
+  let out = t;
+  for (const { proposal, sender } of of(2)) out = updateLeaf(out, sender, proposal.leafNode);
+  for (const { proposal } of of(3)) out = removeLeaf(out, proposal.removed);
+  const addedLeaves = [];
+  for (const { proposal } of of(1)) {
+    const added = addLeaf(out, proposal.keyPackage.leafNode);
+    out = added.tree;
+    addedLeaves.push(added.index);
+  }
+
+  // the resulting group must still be coherent
+  const members = out.filter((node, x) => node && x % 2 === 0).map(node => node.leafNode);
+  const signatureKeys = new Set(members.map(m => m.signatureKey.join()));
+  if (signatureKeys.size !== members.length) fail('same client twice');
+  const encryptionKeys = out.filter(Boolean).map(node => publicKeyOf(node).join());
+  if (new Set(encryptionKeys).size !== encryptionKeys.length) fail('duplicate encryption key');
+  const required = newExtensions.find(e => e.extensionType === 3);
+  const need = required ? decode(RequiredCapabilities, required.extensionData)
+    : { extensions: [], proposals: [], credentials: [] };
+  const credentials = new Set([...need.credentials, ...members.map(m => m.credential.credentialType)]);
+  const wantedExtensions = [...need.extensions, ...extensionTypes].filter(x => x > 5);
+  for (const { capabilities } of members) {
+    if (![...credentials].every(c => capabilities.credentials.includes(c))) fail('unsupported credential type');
+    if (!wantedExtensions.every(x => capabilities.extensions.includes(x))) fail('unsupported extension');
+    if (!need.proposals.every(p => p <= 7 || capabilities.proposals.includes(p))) fail('unsupported proposal type');
+  }
+
+  return { tree: out, addedLeaves, extensions: newExtensions, psks: of(4).map(i => i.proposal.psk),
+    reinit: of(5).length ? of(5)[0].proposal : null,
+    pathRequired: !items.length || items.some(i => [2, 3, 6, 7].includes(i.proposal.proposalType)) };
 }
 
 /* ---------- public API: the shape we are aiming for ---------- */
@@ -750,7 +942,7 @@ return {
     concat, vec, u16, u32, u64, Reader, varint, hash, refHash, expandWithLabel, deriveSecret,
     deriveTreeSecret, signWithLabel, verifyWithLabel, encryptWithLabel, decryptWithLabel,
     deriveKeyPair, x25519PublicKey, tree, encodeGroupContext, keySchedule, exportSecret,
-    messageKey, senderDataKey,
+    SecretTree, senderDataKey, applyProposals,
   },
 };
 });

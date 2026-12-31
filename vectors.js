@@ -167,12 +167,18 @@ const tests = {
       const sd = v.sender_data;
       const s = await m.senderDataKey(h(sd.sender_data_secret), h(sd.ciphertext));
       eq(s.key, sd.key); eq(s.nonce, sd.nonce);
+      const secrets = new m.SecretTree(h(v.encryption_secret), v.leaves.length);
       for (let leaf = 0; leaf < v.leaves.length; leaf++)
-        for (const g of v.leaves[leaf])
-          for (const type of ['handshake', 'application']) {
-            const k = await m.messageKey(h(v.encryption_secret), v.leaves.length, leaf, type, g.generation);
-            eq(k.key, g[type + '_key']); eq(k.nonce, g[type + '_nonce']);
+        for (const type of ['handshake', 'application']) // newest first, to exercise skipped keys
+          for (const g of [...v.leaves[leaf]].reverse()) {
+            const check = (key, nonce) => { eq(key, g[type + '_key']); eq(nonce, g[type + '_nonce']); };
+            await assert.rejects(secrets.use(leaf, type, g.generation, () => { throw new Error('forged'); }), /forged/);
+            await secrets.use(leaf, type, g.generation, check);
+            await assert.rejects(secrets.use(leaf, type, g.generation, check), /already used/);
           }
+      await assert.rejects(secrets.use(0, 'application', 1e6, () => {}), /too far/);
+      await secrets.wipe();
+      await assert.rejects(secrets.use(0, 'application', 50, () => {}));
     }
   },
 };
