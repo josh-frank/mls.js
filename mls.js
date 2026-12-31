@@ -224,14 +224,19 @@ async function keySchedule({ initSecret, commitSecret, pskSecret, groupContext }
   const joinerSecret = await expandWithLabel(prk, 'joiner', groupContext, NH);
   const member = await extract(joinerSecret, pskSecret || new Uint8Array(NH));
   const epochSecret = await expandWithLabel(member, 'epoch', groupContext, NH);
-  const out = { joinerSecret, welcomeSecret: await deriveSecret(member, 'welcome') };
+  const welcomeSecret = await deriveSecret(member, 'welcome');
+  const rest = await epochSecrets(epochSecret);
+  wipe(prk, member, epochSecret);
+  return { joinerSecret, welcomeSecret, ...rest };
+}
+async function epochSecrets(epochSecret) {
   const names = {
     initSecret: 'init', senderDataSecret: 'sender data', encryptionSecret: 'encryption',
     exporterSecret: 'exporter', externalSecret: 'external', confirmationKey: 'confirm',
     membershipKey: 'membership', resumptionPsk: 'resumption', epochAuthenticator: 'authentication',
   };
+  const out = {};
   for (const [name, l] of Object.entries(names)) out[name] = await deriveSecret(epochSecret, l);
-  wipe(prk, member, epochSecret);
   return out;
 }
 const exportSecret = async (exporterSecret, l, context, len) =>
@@ -437,8 +442,10 @@ const Commit = struct(['proposals', list(ProposalOrRef)], ['path', optional(Upda
 
 const GroupContext = struct(['version', U16], ['cipherSuite', U16], ['groupId', BYTES], ['epoch', U64],
   ['treeHash', BYTES], ['confirmedTranscriptHash', BYTES], ['extensions', Extensions]);
-const GroupInfo = struct(['groupContext', GroupContext], ['extensions', Extensions],
-  ['confirmationTag', BYTES], ['signer', U32], ['signature', BYTES]);
+const groupInfoFields = [['groupContext', GroupContext], ['extensions', Extensions],
+  ['confirmationTag', BYTES], ['signer', U32]];
+const GroupInfoContent = struct(...groupInfoFields);
+const GroupInfo = struct(...groupInfoFields, ['signature', BYTES]);
 const GroupSecrets = struct(['joinerSecret', BYTES],
   ['pathSecret', optional(struct(['pathSecret', BYTES]))], ['psks', list(PreSharedKeyID)]);
 const EncryptedGroupSecrets = struct(['newMember', BYTES], ['encryptedGroupSecrets', HPKECiphertext]);
@@ -923,20 +930,375 @@ async function applyProposals({ tree: t, items, committer, groupId, extensions =
     pathRequired: !items.length || items.some(i => [2, 3, 6, 7].includes(i.proposal.proposalType)) };
 }
 
-/* ---------- public API: the shape we are aiming for ---------- */
-const todo = what => async () => { throw new Error('mls.js: ' + what + ' is not implemented yet'); };
-const createGroup = todo('createGroup');             // (groupId, me) -> Group
-const joinGroup = todo('joinGroup');                 // (welcome, me) -> Group
-// Group (immutable; each call resolves to a NEW state):
-//   commit({ add, remove, update }) -> { group, commit, welcome }
-//   process(message)                -> { group, data? }
-//   encrypt(bytes)                  -> { group, message }
+/* ---------- groups ---------- */
+const sameBytes = (a, b) => { // no early exit, for MACs
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+};
+const zeros = () => new Uint8Array(NH);
+const refOfKeyPackage = kp => refHash('MLS 1.0 KeyPackage Reference', KeyPackage.write(kp));
+
+// psks: [{ id: PreSharedKeyID, secret }] in the order the proposals were committed (8.4)
+async function pskSecretFrom(psks) {
+  let out = zeros();
+  for (let i = 0; i < psks.length; i++) {
+    const extracted = await extract(zeros(), psks[i].secret);
+    const input = await expandWithLabel(extracted, 'derived psk',
+      concat(PreSharedKeyID.write(psks[i].id), u16(i), u16(psks.length)), NH);
+    out = await extract(input, out);
+    wipe(extracted, input);
+  }
+  return out;
+}
+async function findPsks(ids, external, group) {
+  return ids.map(id => {
+    let secret;
+    if (id.pskType === 1) {
+      const found = external.find(p => equal(p.id, id.pskId));
+      secret = found && found.secret;
+    } else if (group && equal(group.context.groupId, id.pskGroupId)) {
+      secret = group.resumption.get(id.pskEpoch.toString());
+    }
+    if (!secret) throw new Error('unknown pre-shared key');
+    return { id, secret };
+  });
+}
+
+const framedTBS = (wireFormat, content, context) => concat(u16(1), u16(wireFormat),
+  FramedContent.write(content),
+  content.sender.senderType === 1 ? GroupContext.write(context) : empty);
+const authData = (content, signature, confirmationTag) =>
+  concat(vec(signature), content.contentType === 3 ? vec(confirmationTag) : empty);
+const transcriptHash = (interim, wireFormat, content, signature) =>
+  hash(concat(interim, u16(wireFormat), FramedContent.write(content), vec(signature)));
+const interimHash = (confirmed, tag) => hash(concat(confirmed, vec(tag)));
+const senderAAD = m => concat(vec(m.groupId), u64(m.epoch), u8(m.contentType));
+const contentAAD = m => concat(senderAAD(m), vec(m.authenticatedData));
+const guarded = (nonce, guard) => nonce.map((b, i) => i < 4 ? b ^ guard[i] : b);
+const lowestCommon = (a, b, n) => directPath(a * 2, n).find(x => covers(x, b * 2));
+// keep only private keys whose public half is still where it was
+const survivingKeys = (keys, before, after) => new Map([...keys].filter(([x]) =>
+  before[x] && after[x] && equal(publicKeyOf(before[x]), publicKeyOf(after[x]))));
+
+/* One member's view of one epoch. A commit gives you a NEW Group; adopt it once your
+ * server has accepted the commit, then destroy() the old one. */
+class Group {
+  constructor(state) {
+    Object.assign(this, { proposals: new Map(), sent: { handshake: 0, application: 0 } }, state);
+    this.secretTree = this.secretTree || new SecretTree(this.secrets.encryptionSecret, leafCount(this.tree));
+    this.secrets.encryptionSecret.fill(0); // the secret tree has its own copy
+  }
+  get epoch() { return this.context.epoch; }
+  members() {
+    return this.tree.flatMap((node, x) => node && x % 2 === 0 ? [{ leafIndex: x / 2,
+      identity: node.leafNode.credential.identity && node.leafNode.credential.identity.slice(),
+      signatureKey: node.leafNode.signatureKey.slice() }] : []);
+  }
+  // equal for everyone in the same epoch. Safe to show and compare; it is not a key.
+  safetyCode() {
+    return Array.from(this.secrets.epochAuthenticator.subarray(0, 8),
+      b => b.toString(16).padStart(2, '0')).join('').match(/..../g).join(' ');
+  }
+  // a secret key for your own purposes. Never display or send it.
+  exportSecret(label, context = empty, length = 32) {
+    return exportSecret(this.secrets.exporterSecret, label, context, length);
+  }
+
+  _content(contentType, body) {
+    return { groupId: this.context.groupId, epoch: this.context.epoch,
+      sender: { senderType: 1, leafIndex: this.leafIndex }, authenticatedData: empty, contentType, ...body };
+  }
+  _sign(content) {
+    return signWithLabel(this.signaturePriv, 'FramedContentTBS', framedTBS(2, content, this.context));
+  }
+  async _protect(content, signature, confirmationTag) {
+    const type = content.contentType === 1 ? 'application' : 'handshake';
+    const generation = this.sent[type]++; // claimed before any await, so never reused
+    const header = { groupId: content.groupId, epoch: content.epoch, contentType: content.contentType,
+      authenticatedData: content.authenticatedData };
+    const body = content.contentType === 1 ? vec(content.applicationData)
+      : content.contentType === 2 ? Proposal.write(content.proposal) : Commit.write(content.commit);
+    const guard = crypto.getRandomValues(new Uint8Array(4));
+    const ciphertext = await this.secretTree.use(this.leafIndex, type, generation, (key, nonce) =>
+      aead('encrypt', key, guarded(nonce, guard), contentAAD(header),
+        concat(body, authData(content, signature, confirmationTag))));
+    const sd = await senderDataKey(this.secrets.senderDataSecret, ciphertext);
+    const encryptedSenderData = await aead('encrypt', sd.key, sd.nonce, senderAAD(header),
+      concat(u32(this.leafIndex), u32(generation), guard));
+    return MLSMessage.write({ version: 1, wireFormat: 2,
+      privateMessage: { ...header, encryptedSenderData, ciphertext } });
+  }
+
+  async encrypt(data) {
+    if (this.proposals.size) throw new Error('commit or receive a commit for pending proposals first');
+    const content = this._content(1, { applicationData: data });
+    return this._protect(content, await this._sign(content));
+  }
+
+  _checkHeader(message) {
+    if (!equal(message.groupId, this.context.groupId)) throw new Error('message is for another group');
+    if (message.epoch !== this.context.epoch) throw new Error('message is for another epoch');
+  }
+  _senderKey(leaf) {
+    checkMember(this.tree, leaf);
+    return this.tree[leaf * 2].leafNode.signatureKey;
+  }
+  async _checkSignature(wireFormat, content, signature) {
+    const key = this._senderKey(content.sender.leafIndex);
+    if (!await verifyWithLabel(key, 'FramedContentTBS', framedTBS(wireFormat, content, this.context), signature))
+      throw new Error('bad message signature');
+  }
+  async _openPublic(m) {
+    const { content } = m;
+    this._checkHeader(content);
+    if (content.sender.senderType !== 1) throw new Error('external senders are not supported');
+    if (content.contentType === 1) throw new Error('application data must be encrypted');
+    await this._checkSignature(1, content, m.signature);
+    const tag = await hmac(this.secrets.membershipKey, concat(framedTBS(1, content, this.context),
+      authData(content, m.signature, m.confirmationTag)));
+    if (!sameBytes(tag, m.membershipTag)) throw new Error('bad membership tag');
+    return { wireFormat: 1, content, signature: m.signature, confirmationTag: m.confirmationTag };
+  }
+  async _openPrivate(m) {
+    this._checkHeader(m);
+    const sd = await senderDataKey(this.secrets.senderDataSecret, m.ciphertext);
+    const data = new Reader(await aead('decrypt', sd.key, sd.nonce, senderAAD(m), m.encryptedSenderData));
+    const leafIndex = data.uint(4), generation = data.uint(4), guard = data.take(4);
+    data.end();
+    if (leafIndex === this.leafIndex) throw new Error('this is your own message');
+    this._senderKey(leafIndex);
+    const type = m.contentType === 1 ? 'application' : 'handshake';
+    return this.secretTree.use(leafIndex, type, generation, async (key, nonce) => {
+      const r = new Reader(await aead('decrypt', key, guarded(nonce, guard), contentAAD(m), m.ciphertext));
+      const content = { groupId: m.groupId, epoch: m.epoch, sender: { senderType: 1, leafIndex },
+        authenticatedData: m.authenticatedData, contentType: m.contentType };
+      if (m.contentType === 1) content.applicationData = BYTES.read(r);
+      else if (m.contentType === 2) content.proposal = Proposal.read(r);
+      else if (m.contentType === 3) content.commit = Commit.read(r);
+      else throw new Error('unknown content type');
+      const signature = BYTES.read(r);
+      const confirmationTag = m.contentType === 3 ? BYTES.read(r) : undefined;
+      if (r.take(r.b.length - r.i).some(b => b)) throw new Error('non-zero padding');
+      await this._checkSignature(2, content, signature);
+      return { wireFormat: 2, content, signature, confirmationTag };
+    });
+  }
+
+  /* Takes anything another member sent. Resolves to one of
+   *   { group, data, sender }  an application message
+   *   { group }                a proposal or a commit: use the returned group from now on
+   *   { group: null, removed: true }  that commit removed you */
+  async process(bytes, { psks = [] } = {}) {
+    const msg = decode(MLSMessage, bytes);
+    if (msg.version !== 1 || msg.wireFormat > 2) throw new Error('not a group message');
+    const opened = msg.wireFormat === 1 ? await this._openPublic(msg.publicMessage)
+      : await this._openPrivate(msg.privateMessage);
+    const { content } = opened, sender = content.sender.leafIndex;
+    if (content.contentType === 1) return { group: this, data: content.applicationData, sender };
+    if (sender === this.leafIndex) throw new Error('this is your own message');
+    if (content.contentType === 2) {
+      const ref = await refHash('MLS 1.0 Proposal Reference', concat(u16(opened.wireFormat),
+        FramedContent.write(content), authData(content, opened.signature)));
+      this.proposals.set(ref.join(), { ref, sender, proposal: content.proposal });
+      return { group: this };
+    }
+    return this._applyCommit(opened, psks);
+  }
+
+  async _applyCommit({ wireFormat, content, signature, confirmationTag }, external) {
+    const sender = content.sender.leafIndex, { commit } = content;
+    const items = commit.proposals.map(p => {
+      if (p.type === 1) return { proposal: p.proposal, sender };
+      const found = this.proposals.get(p.reference.join());
+      if (!found) throw new Error('commit refers to a proposal we never received');
+      return found;
+    });
+    const applied = await applyProposals({ tree: this.tree, items, committer: sender,
+      groupId: this.context.groupId, extensions: this.context.extensions });
+    if (applied.pathRequired && !commit.path) throw new Error('invalid commit: path required');
+    if (items.some(i => i.proposal.proposalType === 3 && i.proposal.removed === this.leafIndex))
+      return { group: null, removed: true };
+    const epoch = this.context.epoch + 1n;
+    let newTree = applied.tree, commitSecret = zeros();
+    let privateKeys = survivingKeys(this.privateKeys, this.tree, applied.tree);
+    if (commit.path) {
+      const result = await processUpdatePath({ tree: applied.tree, sender, receiver: this.leafIndex,
+        updatePath: commit.path, privateKeys, addedLeaves: applied.addedLeaves,
+        groupContext: { ...this.context, epoch, extensions: applied.extensions } });
+      ({ tree: newTree, privateKeys, commitSecret } = result);
+      wipe(result.pathSecret);
+    }
+    const psks = await findPsks(applied.psks, external, this);
+    const context = { ...this.context, epoch, extensions: applied.extensions,
+      treeHash: await treeHash(newTree),
+      confirmedTranscriptHash: await transcriptHash(this.interim, wireFormat, content, signature) };
+    const secrets = await keySchedule({ initSecret: this.secrets.initSecret, commitSecret,
+      pskSecret: await pskSecretFrom(psks), groupContext: GroupContext.write(context) });
+    if (!sameBytes(await hmac(secrets.confirmationKey, context.confirmedTranscriptHash), confirmationTag))
+      throw new Error('bad confirmation tag');
+    return { group: await this._next({ tree: newTree, context, secrets, privateKeys, confirmationTag }) };
+  }
+
+  async _next({ tree: newTree, context, secrets, privateKeys, confirmationTag }) {
+    const resumption = new Map(this.resumption).set(context.epoch.toString(), secrets.resumptionPsk);
+    for (const epoch of resumption.keys()) if (resumption.size > 5) resumption.delete(epoch);
+    return new Group({ tree: newTree, context, secrets, privateKeys, resumption, leafIndex: this.leafIndex,
+      signaturePriv: this.signaturePriv.slice(),
+      interim: await interimHash(context.confirmedTranscriptHash, confirmationTag) });
+  }
+
+  /* add: key package blobs. remove: leaf indexes (see members()).
+   * Resolves to { group, commit, welcome }: send `commit` to current members, `welcome`
+   * (null if nobody was added) to the new ones. */
+  async commit({ add = [], remove = [], psks = [] } = {}) {
+    const items = [...this.proposals.values()];
+    const references = items.map(i => ({ type: 2, reference: i.ref }));
+    const inline = [];
+    for (const bytes of add)
+      inline.push({ proposalType: 1, keyPackage: await readKeyPackage(bytes) });
+    for (const removed of remove) inline.push({ proposalType: 3, removed });
+    items.push(...inline.map(proposal => ({ proposal, sender: this.leafIndex })));
+    const applied = await applyProposals({ tree: this.tree, items, committer: this.leafIndex,
+      groupId: this.context.groupId, extensions: this.context.extensions });
+    const epoch = this.context.epoch + 1n;
+    const path = await createUpdatePath({ tree: applied.tree, sender: this.leafIndex,
+      signaturePriv: this.signaturePriv, addedLeaves: applied.addedLeaves,
+      groupContext: { ...this.context, epoch, extensions: applied.extensions } });
+    const content = this._content(3, { commit: {
+      proposals: [...references, ...inline.map(proposal => ({ type: 1, proposal }))],
+      path: path.updatePath } });
+    const signature = await this._sign(content);
+    const context = { ...this.context, epoch, extensions: applied.extensions,
+      treeHash: await treeHash(path.tree),
+      confirmedTranscriptHash: await transcriptHash(this.interim, 2, content, signature) };
+    const pskSecret = await pskSecretFrom(await findPsks(applied.psks, psks, this));
+    const secrets = await keySchedule({ initSecret: this.secrets.initSecret,
+      commitSecret: path.commitSecret, pskSecret, groupContext: GroupContext.write(context) });
+    const confirmationTag = await hmac(secrets.confirmationKey, context.confirmedTranscriptHash);
+    const commit = await this._protect(content, signature, confirmationTag);
+
+    let welcome = null;
+    const added = items.filter(i => i.proposal.proposalType === 1);
+    if (added.length) {
+      const info = { groupContext: context, confirmationTag, signer: this.leafIndex,
+        extensions: [{ extensionType: 2, extensionData: encodeRatchetTree(path.tree) }] };
+      info.signature = await signWithLabel(this.signaturePriv, 'GroupInfoTBS', GroupInfoContent.write(info));
+      const key = await expandWithLabel(secrets.welcomeSecret, 'key', empty, NK);
+      const nonce = await expandWithLabel(secrets.welcomeSecret, 'nonce', empty, NN);
+      const encryptedGroupInfo = await aead('encrypt', key, nonce, empty, GroupInfo.write(info));
+      const entries = [];
+      for (let i = 0; i < added.length; i++) {
+        const kp = added[i].proposal.keyPackage;
+        const node = lowestCommon(this.leafIndex, applied.addedLeaves[i], leafCount(path.tree));
+        const groupSecrets = GroupSecrets.write({ joinerSecret: secrets.joinerSecret,
+          pathSecret: { pathSecret: path.pathSecrets.get(node) }, psks: applied.psks });
+        entries.push({ newMember: await refOfKeyPackage(kp), encryptedGroupSecrets:
+          await encryptWithLabel(kp.initKey, 'Welcome', encryptedGroupInfo, groupSecrets) });
+        wipe(groupSecrets);
+      }
+      welcome = MLSMessage.write({ version: 1, wireFormat: 3,
+        welcome: { cipherSuite: SUITE, secrets: entries, encryptedGroupInfo } });
+      wipe(key, nonce);
+    }
+    wipe(secrets.joinerSecret, secrets.welcomeSecret, path.commitSecret, ...path.pathSecrets.values());
+    const group = await this._next({ tree: path.tree, context, secrets,
+      privateKeys: path.privateKeys, confirmationTag });
+    return { group, commit, welcome };
+  }
+
+  // wipes this epoch's secrets. The Group is unusable afterwards.
+  async destroy() {
+    await this.secretTree.wipe();
+    wipe(this.signaturePriv, ...Object.values(this.secrets));
+  }
+}
+
+function openSecrets(blob) {
+  const s = decode(KeyPackageSecrets, blob);
+  if (s.format !== SECRETS_FORMAT) throw new Error('unknown secrets format');
+  return { ...s, kp: decode(MLSMessage, s.keyPackage).keyPackage };
+}
+
+// me: what createKeyPackage() returned
+async function createGroup(groupId, me) {
+  if (typeof groupId === 'string') groupId = utf8(groupId);
+  const s = openSecrets(me.secrets);
+  const t = [{ nodeType: 1, leafNode: s.kp.leafNode }];
+  const context = { version: 1, cipherSuite: SUITE, groupId, epoch: 0n, treeHash: await treeHash(t),
+    confirmedTranscriptHash: empty, extensions: [] };
+  const epochSecret = crypto.getRandomValues(zeros());
+  const secrets = await epochSecrets(epochSecret);
+  wipe(epochSecret, s.initPriv);
+  const tag = await hmac(secrets.confirmationKey, empty);
+  return new Group({ tree: t, context, secrets, leafIndex: 0, signaturePriv: s.signaturePriv,
+    privateKeys: new Map([[0, s.encryptionPriv]]), interim: await interimHash(empty, tag),
+    resumption: new Map([['0', secrets.resumptionPsk]]) });
+}
+
+/* Join from a Welcome blob. Afterwards check members(): a valid Welcome proves who is in the
+ * group only as far as you trust those identities. */
+async function joinGroup(welcomeBytes, me, { ratchetTree, psks = [] } = {}) {
+  const msg = decode(MLSMessage, welcomeBytes);
+  if (msg.version !== 1 || msg.wireFormat !== 3 || msg.welcome.cipherSuite !== SUITE)
+    throw new Error('not a welcome we can use');
+  const s = openSecrets(me.secrets), { welcome } = msg;
+  const ref = await refOfKeyPackage(s.kp);
+  const entry = welcome.secrets.find(e => equal(e.newMember, ref));
+  if (!entry) throw new Error('this welcome is not for that key package');
+  const { kemOutput, ciphertext } = entry.encryptedGroupSecrets;
+  const gs = decode(GroupSecrets,
+    await decryptWithLabel(s.initPriv, 'Welcome', welcome.encryptedGroupInfo, kemOutput, ciphertext));
+  const pskSecret = await pskSecretFrom(await findPsks(gs.psks, psks));
+  const prk = await extract(gs.joinerSecret, pskSecret);
+  const welcomeSecret = await deriveSecret(prk, 'welcome');
+  const info = decode(GroupInfo, await aead('decrypt',
+    await expandWithLabel(welcomeSecret, 'key', empty, NK),
+    await expandWithLabel(welcomeSecret, 'nonce', empty, NN), empty, welcome.encryptedGroupInfo));
+  const context = info.groupContext;
+  if (context.version !== 1 || context.cipherSuite !== SUITE) throw new Error('unsupported group');
+
+  const inGroupInfo = info.extensions.find(e => e.extensionType === 2);
+  const treeBytes = inGroupInfo ? inGroupInfo.extensionData : ratchetTree;
+  if (!treeBytes) throw new Error('no ratchet tree supplied');
+  const t = decodeRatchetTree(treeBytes);
+  checkMember(t, info.signer);
+  if (!await verifyWithLabel(t[info.signer * 2].leafNode.signatureKey, 'GroupInfoTBS',
+    GroupInfoContent.write(info), info.signature)) throw new Error('bad group info signature');
+  if (!equal(await treeHash(t), context.treeHash)) throw new Error('tree does not match group');
+  await validateTree(t, context.groupId);
+  const mine = LeafNode.write(s.kp.leafNode);
+  const at = t.findIndex((node, x) => node && x % 2 === 0 && equal(LeafNode.write(node.leafNode), mine));
+  if (at < 0) throw new Error('we are not in the tree');
+  const leafIndex = at / 2;
+  if (leafIndex === info.signer) throw new Error('signer cannot be the new member');
+
+  const privateKeys = new Map([[at, s.encryptionPriv]]);
+  if (gs.pathSecret) {
+    const path = filteredDirectPath(t, info.signer);
+    let secret = gs.pathSecret.pathSecret;
+    for (let i = path.findIndex(p => covers(p.node, at)); i >= 0 && i < path.length; i++) {
+      const pair = await nodeKeys(secret);
+      if (!equal(pair.pub, publicKeyOf(t[path[i].node]))) throw new Error('path secret does not match tree');
+      privateKeys.set(path[i].node, pair.priv);
+      secret = await deriveSecret(secret, 'path');
+    }
+  }
+  const member = await expandWithLabel(prk, 'epoch', GroupContext.write(context), NH);
+  const secrets = await epochSecrets(member);
+  if (!sameBytes(await hmac(secrets.confirmationKey, context.confirmedTranscriptHash), info.confirmationTag))
+    throw new Error('bad confirmation tag');
+  wipe(prk, member, welcomeSecret, gs.joinerSecret, s.initPriv);
+  return new Group({ tree: t, context, secrets, leafIndex, signaturePriv: s.signaturePriv, privateKeys,
+    interim: await interimHash(context.confirmedTranscriptHash, info.confirmationTag),
+    resumption: new Map([[context.epoch.toString(), secrets.resumptionPsk]]) });
+}
 
 return {
-  createKeyPackage, readKeyPackage, createGroup, joinGroup,
+  createKeyPackage, readKeyPackage, createGroup, joinGroup, Group,
   // exposed for tests while sketching
   internal: {
-    codecs, decode,
+    codecs: { ...codecs, KeyPackageSecrets }, decode, pskSecretFrom,
     resolution, treeHash, validateTree, encodeRatchetTree, decodeRatchetTree, addLeaf, updateLeaf,
     removeLeaf, nodeKeys, createUpdatePath, mergeUpdatePath, processUpdatePath,
     concat, vec, u16, u32, u64, Reader, varint, hash, refHash, expandWithLabel, deriveSecret,

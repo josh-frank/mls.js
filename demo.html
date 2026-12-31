@@ -1,0 +1,69 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>mls.js two-tab demo</title>
+<style>
+  body { font: 16px system-ui, sans-serif; max-width: 34rem; margin: 2rem auto; padding: 0 1rem; }
+  #code { font: 600 2rem monospace; min-height: 2.5rem; }
+  button, input { font: inherit; padding: .4rem .8rem; }
+  li { margin: .2rem 0; }
+</style>
+<h1>mls.js demo</h1>
+<p>Open this page in two tabs. Pick <b>Alice</b> in one first, then <b>Bob</b> in the other.</p>
+<p><button id="alice">I am Alice</button> <button id="bob">I am Bob</button></p>
+<p id="status"></p>
+<p id="code"></p>
+<form id="form" hidden><input id="text" autocomplete="off" placeholder="Say something"> <button>Send</button></form>
+<ul id="log"></ul>
+<p><small>A demo only. Tabs do not verify each other's identity, and nothing is saved.</small></p>
+<script src="mls.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const wire = new BroadcastChannel('mls-demo'); // stands in for your server
+let role, me, group, queue = Promise.resolve();
+const say = text => { $('status').textContent = text; };
+const log = text => { const li = document.createElement('li'); li.textContent = text; $('log').append(li); };
+function show() {
+  $('code').textContent = group.safetyCode();
+  $('form').hidden = false;
+  say('Connected. Both tabs should show the same code.');
+}
+const run = task => { queue = queue.then(task).catch(e => say('Error: ' + e.message)); };
+
+async function start(name) {
+  role = name;
+  $('alice').disabled = $('bob').disabled = true;
+  me = await mls.createKeyPackage(name);
+  if (role === 'alice') {
+    group = await mls.createGroup('demo room', me);
+    say('Group created. Now choose Bob in another tab.');
+  } else {
+    say('Asking Alice to add me...');
+    wire.postMessage({ type: 'keyPackage', bytes: me.keyPackage });
+  }
+}
+wire.onmessage = ({ data }) => run(async () => {
+  if (data.type === 'keyPackage' && role === 'alice' && group.members().length === 1) {
+    const step = await group.commit({ add: [data.bytes] });
+    group = step.group;
+    wire.postMessage({ type: 'welcome', bytes: step.welcome });
+    show();
+  } else if (data.type === 'welcome' && role === 'bob' && !group) {
+    group = await mls.joinGroup(data.bytes, me);
+    show();
+  } else if (data.type === 'message' && group) {
+    const got = await group.process(data.bytes);
+    log((role === 'alice' ? 'Bob: ' : 'Alice: ') + new TextDecoder().decode(got.data));
+  }
+});
+$('alice').onclick = () => run(() => start('alice'));
+$('bob').onclick = () => run(() => start('bob'));
+$('form').onsubmit = event => {
+  event.preventDefault();
+  const text = $('text').value;
+  $('text').value = '';
+  if (text) run(async () => {
+    wire.postMessage({ type: 'message', bytes: await group.encrypt(new TextEncoder().encode(text)) });
+    log('You: ' + text);
+  });
+};
+</script>

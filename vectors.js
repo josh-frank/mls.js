@@ -126,6 +126,65 @@ const tests = {
       }
     }
   },
+  async 'psk_secret'() {
+    for (const v of suite1('psk_secret'))
+      eq(await m.pskSecretFrom(v.psks.map(p => ({ secret: h(p.psk),
+        id: { pskType: 1, pskId: h(p.psk_id), pskNonce: h(p.psk_nonce) } }))), v.psk_secret);
+  },
+  ...Object.fromEntries(['passive-client-welcome', 'passive-client-handling-commit', 'passive-client-random']
+    .map(file => [file, async () => {
+      let cases = 0, epochs = 0;
+      for (const v of suite1(file)) {
+        const secrets = m.codecs.KeyPackageSecrets.write({ format: 1, initPriv: h(v.init_priv),
+          encryptionPriv: h(v.encryption_priv), signaturePriv: h(v.signature_priv), keyPackage: h(v.key_package) });
+        const psks = v.external_psks.map(p => ({ id: h(p.psk_id), secret: h(p.psk) }));
+        let group = await mls.joinGroup(h(v.welcome), { secrets },
+          { ratchetTree: v.ratchet_tree && h(v.ratchet_tree), psks });
+        eq(group.secrets.epochAuthenticator, v.initial_epoch_authenticator, file + ' join ' + cases);
+        for (const e of v.epochs) {
+          for (const p of e.proposals) await group.process(h(p));
+          ({ group } = await group.process(h(e.commit), { psks }));
+          eq(group.secrets.epochAuthenticator, e.epoch_authenticator, file + ' ' + cases + ' epoch');
+          epochs++;
+        }
+        cases++;
+      }
+      assert(cases, 'no vectors');
+      console.log('  ', cases, 'groups joined,', epochs, 'commits followed');
+    }])),
+  async 'group round trip'() {
+    const people = {};
+    for (const n of ['alice', 'bob', 'carol']) people[n] = await mls.createKeyPackage(n);
+    let alice = await mls.createGroup('room', people.alice);
+    let step = await alice.commit({ add: [people.bob.keyPackage] });
+    alice = step.group;
+    let bob = await mls.joinGroup(step.welcome, people.bob);
+    assert.strictEqual(alice.safetyCode(), bob.safetyCode());
+    const text = b => Buffer.from(b).toString();
+    const [one, two] = await Promise.all([alice.encrypt(Buffer.from('one')), alice.encrypt(Buffer.from('two'))]);
+    assert.strictEqual(text((await bob.process(two)).data), 'two'); // out of order
+    assert.strictEqual(text((await bob.process(one)).data), 'one');
+    await assert.rejects(bob.process(one), /already used/);
+
+    step = await bob.commit({ add: [people.carol.keyPackage] }); // the newcomer commits
+    bob = step.group;
+    ({ group: alice } = await alice.process(step.commit));
+    let carol = await mls.joinGroup(step.welcome, people.carol);
+    assert.strictEqual(carol.safetyCode(), alice.safetyCode());
+    assert.strictEqual(carol.safetyCode(), bob.safetyCode());
+    assert.deepStrictEqual(await alice.exportSecret('files'), await carol.exportSecret('files'));
+
+    step = await carol.commit({ remove: [1] });
+    carol = step.group;
+    ({ group: alice } = await alice.process(step.commit));
+    assert.strictEqual((await bob.process(step.commit)).removed, true);
+    await assert.rejects(bob.process(await carol.encrypt(Buffer.from('secret'))), /another epoch/);
+    assert.strictEqual(text((await alice.process(await carol.encrypt(Buffer.from('hi')))).data), 'hi');
+    assert.strictEqual(alice.safetyCode(), carol.safetyCode());
+    step = await alice.commit(); // a plain key refresh
+    ({ group: carol } = await carol.process(step.commit));
+    assert.strictEqual(step.group.safetyCode(), carol.safetyCode());
+  },
   async 'crypto-basics'() {
     for (const v of suite1('crypto-basics')) {
       let t = v.ref_hash; eq(await m.refHash(t.label, h(t.value)), t.out, 'ref_hash');
