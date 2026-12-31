@@ -986,6 +986,10 @@ const survivingKeys = (keys, before, after) => new Map([...keys].filter(([x]) =>
 class Group {
   constructor(state) {
     Object.assign(this, { proposals: new Map(), sent: { handshake: 0, application: 0 } }, state);
+    // own copies, so destroy() on one epoch can't wipe another's keys
+    const copy = map => new Map([...map].map(([k, v]) => [k, v.slice()]));
+    this.resumption = copy(this.resumption);
+    this.privateKeys = copy(this.privateKeys);
     this.secretTree = this.secretTree || new SecretTree(this.secrets.encryptionSecret, leafCount(this.tree));
     this.secrets.encryptionSecret.fill(0); // the secret tree has its own copy
   }
@@ -1148,17 +1152,38 @@ class Group {
       interim: await interimHash(context.confirmedTranscriptHash, confirmationTag) });
   }
 
+  /* Picks the pending proposals that can be committed together with our own (12.2). The rest
+   * are left out, so one member's bad proposal can't stop everyone else from committing. */
+  async _usablePending(inline, external) {
+    const check = async items => {
+      const applied = await applyProposals({ tree: this.tree, items, committer: this.leafIndex,
+        groupId: this.context.groupId, extensions: this.context.extensions });
+      await findPsks(applied.psks, external, this);
+    };
+    await check(inline); // problems with what the caller asked for still throw
+    // Removes win over anything else for a member; otherwise the newest proposal wins
+    const newest = [...this.proposals.values()].reverse();
+    const isRemove = i => i.proposal.proposalType === 3;
+    const kept = [];
+    for (const item of [...newest.filter(isRemove), ...newest.filter(i => !isRemove(i))]) {
+      try { await check([...kept, item, ...inline]); kept.push(item); }
+      catch (e) { /* invalid or conflicting: leave it out */ }
+    }
+    return kept;
+  }
+
   /* add: key package blobs. remove: leaf indexes (see members()).
    * Resolves to { group, commit, welcome }: send `commit` to current members, `welcome`
    * (null if nobody was added) to the new ones. */
   async commit({ add = [], remove = [], psks = [] } = {}) {
-    const items = [...this.proposals.values()];
-    const references = items.map(i => ({ type: 2, reference: i.ref }));
     const inline = [];
     for (const bytes of add)
       inline.push({ proposalType: 1, keyPackage: await readKeyPackage(bytes) });
     for (const removed of remove) inline.push({ proposalType: 3, removed });
-    items.push(...inline.map(proposal => ({ proposal, sender: this.leafIndex })));
+    const own = inline.map(proposal => ({ proposal, sender: this.leafIndex }));
+    const pending = await this._usablePending(own, psks);
+    const references = pending.map(i => ({ type: 2, reference: i.ref }));
+    const items = [...pending, ...own];
     const applied = await applyProposals({ tree: this.tree, items, committer: this.leafIndex,
       groupId: this.context.groupId, extensions: this.context.extensions });
     const epoch = this.context.epoch + 1n;
@@ -1210,7 +1235,8 @@ class Group {
   // wipes this epoch's secrets. The Group is unusable afterwards.
   async destroy() {
     await this.secretTree.wipe();
-    wipe(this.signaturePriv, ...Object.values(this.secrets));
+    wipe(this.signaturePriv, ...Object.values(this.secrets),
+      ...this.resumption.values(), ...this.privateKeys.values());
   }
 }
 
