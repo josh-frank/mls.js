@@ -40,5 +40,33 @@ async function badProposalsAreLeftOut() {
   console.log('ok bad proposals do not block commit()');
 }
 
-(async () => { await destroyKeepsNewEpoch(); await badProposalsAreLeftOut(); })()
+async function approveHook() {
+  const [ak, bk, mk, ek] = await Promise.all(['alice', 'bob', 'mallory', 'eve'].map(n => mls.createKeyPackage(n)));
+  const s = await (await mls.createGroup('g', ak)).commit({ add: [bk.keyPackage, mk.keyPackage] });
+  const a = s.group, b = await mls.joinGroup(s.welcome, bk), m = await mls.joinGroup(s.welcome, mk);
+
+  const kp = await mls.internal.decode(mls.internal.codecs.MLSMessage, ek.keyPackage).keyPackage;
+  const content = m._content(2, { proposal: { proposalType: 1, keyPackage: kp } });
+  const proposal = await m._protect(content, await m._sign(content));
+  const seen = await a.process(proposal);
+  assert.strictEqual(seen.sender, m.leafIndex);
+  assert.strictEqual((await a.commit()).welcome, null); // not approved by default
+  assert.ok((await a.commit({ approve: c => c.added.length === 1 })).welcome);
+
+  // Mallory renames herself to alice
+  const x = m.leafIndex * 2, leaf = m.tree[x].leafNode;
+  m.proposals.clear();
+  m.tree[x] = { nodeType: 1, leafNode: { ...leaf,
+    credential: { credentialType: 1, identity: new TextEncoder().encode('alice') } } };
+  const evil = (await m.commit()).commit;
+  let asked;
+  await assert.rejects(b.process(evil, { approve: c => { asked = c; return false; } }), /rejected by application/);
+  assert.strictEqual(asked.changed.length, 1);
+  assert.strictEqual(asked.committer, m.leafIndex);
+  const fresh = await mls.joinGroup(s.welcome, bk); // a's handshake state is separate from b's
+  await assert.rejects(fresh.process(evil), /rejected by application/);
+}
+
+(async () => { await destroyKeepsNewEpoch(); await badProposalsAreLeftOut(); await approveHook();
+  console.log('ok approve() gates proposals and identity changes'); })()
   .catch(e => { console.error(e.message); process.exit(1); });

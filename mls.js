@@ -994,6 +994,30 @@ const lowestCommon = (a, b, n) => directPath(a * 2, n).find(x => covers(x, b * 2
 const survivingKeys = (keys, before, after) => new Map([...keys].filter(([x]) =>
   before[x] && after[x] && equal(publicKeyOf(before[x]), publicKeyOf(after[x]))));
 
+/* What a commit or proposal would do to the membership, for the application's approve() hook.
+ * Leaf indexes are not identities: a removed member's slot can be reused by an added one. */
+function describeChange(before, after, items, addedLeaves, committer) {
+  const member = (t, leafIndex) => {
+    const { credential, signatureKey } = t[leafIndex * 2].leafNode;
+    return { leafIndex, identity: credential.identity && credential.identity.slice(),
+      signatureKey: signatureKey.slice() };
+  };
+  const same = (a, b) => equal(a.signatureKey, b.signatureKey) &&
+    equal(Credential.write(a.credential), Credential.write(b.credential));
+  const gone = items.filter(i => i.proposal.proposalType === 3).map(i => i.proposal.removed);
+  const changed = [];
+  for (let x = 0; x < before.length; x += 2) {
+    if (!before[x] || !after[x] || gone.includes(x / 2) || same(before[x].leafNode, after[x].leafNode)) continue;
+    changed.push({ before: member(before, x / 2), after: member(after, x / 2) });
+  }
+  return { committer, changed,
+    added: addedLeaves.map(i => member(after, i)),
+    removed: gone.map(i => member(before, i)),
+    proposals: items.map(i => ({ proposedBy: i.sender, proposalType: i.proposal.proposalType })) };
+}
+// used when the application gives no approve(): nobody may change who they are
+const keepsIdentities = change => change.changed.length === 0;
+
 /* One member's view of one epoch. A commit gives you a NEW Group; adopt it once your
  * server has accepted the commit, then destroy() the old one. */
 class Group {
@@ -1106,7 +1130,7 @@ class Group {
    *   { group, data, sender }  an application message
    *   { group }                a proposal or a commit: use the returned group from now on
    *   { group: null, removed: true }  that commit removed you */
-  async process(bytes, { psks = [] } = {}) {
+  async process(bytes, { psks = [], approve = keepsIdentities } = {}) {
     const msg = decode(MLSMessage, bytes);
     if (msg.version !== 1 || msg.wireFormat > 2) throw new Error('not a group message');
     const opened = msg.wireFormat === 1 ? await this._openPublic(msg.publicMessage)
@@ -1118,12 +1142,12 @@ class Group {
       const ref = await refHash('MLS 1.0 Proposal Reference', concat(u16(opened.wireFormat),
         FramedContent.write(content), authData(content, opened.signature)));
       this.proposals.set(ref.join(), { ref, sender, proposal: content.proposal });
-      return { group: this };
+      return { group: this, sender, proposal: content.proposal };
     }
-    return this._applyCommit(opened, psks);
+    return this._applyCommit(opened, psks, approve);
   }
 
-  async _applyCommit({ wireFormat, content, signature, confirmationTag }, external) {
+  async _applyCommit({ wireFormat, content, signature, confirmationTag }, external, approve) {
     const sender = content.sender.leafIndex, { commit } = content;
     const items = commit.proposals.map(p => {
       if (p.type === 1) return { proposal: p.proposal, sender };
@@ -1154,6 +1178,9 @@ class Group {
       pskSecret: await pskSecretFrom(psks), groupContext: GroupContext.write(context) });
     if (!sameBytes(await hmac(secrets.confirmationKey, context.confirmedTranscriptHash), confirmationTag))
       throw new Error('bad confirmation tag');
+    // asked only once the commit has passed every check, and before anything is adopted
+    const change = describeChange(this.tree, newTree, items, applied.addedLeaves, sender);
+    if (await approve(change) !== true) throw new Error('commit rejected by application');
     return { group: await this._next({ tree: newTree, context, secrets, privateKeys, confirmationTag }) };
   }
 
@@ -1167,11 +1194,12 @@ class Group {
 
   /* Picks the pending proposals that can be committed together with our own (12.2). The rest
    * are left out, so one member's bad proposal can't stop everyone else from committing. */
-  async _usablePending(inline, external) {
+  async _usablePending(inline, external, approve) {
     const check = async items => {
       const applied = await applyProposals({ tree: this.tree, items, committer: this.leafIndex,
         groupId: this.context.groupId, extensions: this.context.extensions });
       await findPsks(applied.psks, external, this);
+      return applied;
     };
     await check(inline); // problems with what the caller asked for still throw
     // Removes win over anything else for a member; otherwise the newest proposal wins
@@ -1179,8 +1207,14 @@ class Group {
     const isRemove = i => i.proposal.proposalType === 3;
     const kept = [];
     for (const item of [...newest.filter(isRemove), ...newest.filter(i => !isRemove(i))]) {
-      try { await check([...kept, item, ...inline]); kept.push(item); }
-      catch (e) { /* invalid or conflicting: leave it out */ }
+      try { await check([...kept, item, ...inline]); }
+      catch (e) { continue; /* invalid or conflicting: leave it out */ }
+      // someone else's proposal goes out under our name only if the application says so
+      let alone;
+      try { alone = await check([item]); }
+      catch (e) { continue; }
+      const change = describeChange(this.tree, alone.tree, [item], alone.addedLeaves, this.leafIndex);
+      if (await approve(change) === true) kept.push(item);
     }
     return kept;
   }
@@ -1188,13 +1222,13 @@ class Group {
   /* add: key package blobs. remove: leaf indexes (see members()).
    * Resolves to { group, commit, welcome }: send `commit` to current members, `welcome`
    * (null if nobody was added) to the new ones. */
-  async commit({ add = [], remove = [], psks = [] } = {}) {
+  async commit({ add = [], remove = [], psks = [], approve = () => false } = {}) {
     const inline = [];
     for (const bytes of add)
       inline.push({ proposalType: 1, keyPackage: await readKeyPackage(bytes) });
     for (const removed of remove) inline.push({ proposalType: 3, removed });
     const own = inline.map(proposal => ({ proposal, sender: this.leafIndex }));
-    const pending = await this._usablePending(own, psks);
+    const pending = await this._usablePending(own, psks, approve);
     const references = pending.map(i => ({ type: 2, reference: i.ref }));
     const items = [...pending, ...own];
     const applied = await applyProposals({ tree: this.tree, items, committer: this.leafIndex,

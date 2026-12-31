@@ -122,8 +122,8 @@ test('a weak key in a received ratchet tree is rejected', async () => {
   await assert.rejects(m.validateTree(tree, new Uint8Array(1)), /X25519/);
 });
 
-/* ---------- open: suggested API ---------- */
-test('the application can refuse a commit', { todo: 'process() has no approve option' }, async () => {
+/* ---------- the approve() hook ---------- */
+test('the application can refuse a commit', async () => {
   const { alice, bob } = await pair();
   const step = await alice.commit();
   await assert.rejects(bob.process(step.commit, { approve: () => false }));

@@ -38,6 +38,9 @@ const got = await b.process(await a.encrypt(enc.encode('hi'))); // got.data
 
 - `secrets` from `createKeyPackage` is private and **not encrypted**.
 - Your app must verify identities and decide who may add or remove whom.
+- Pass `approve(change)` to `process()` and `commit()` to do that. It gets
+  `{ committer, proposals, added, removed, changed }` and must return `true`. Without it, `process()`
+  refuses identity or signature key changes, and `commit()` leaves out other members' proposals.
 - Your server must accept only one commit per epoch.
 
 ## Test
