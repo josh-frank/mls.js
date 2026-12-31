@@ -123,6 +123,14 @@ async function dh(priv, pub) {
   return out;
 }
 
+/* Throws on a low-order public key, which would give an all-zero shared secret with anyone.
+ * Any clamped scalar is a multiple of the cofactor, so a fixed one is enough to tell. */
+const PROBE = new Uint8Array(32).fill(1);
+async function checkPublicKey(pub) {
+  try { await dh(PROBE, pub); }
+  catch (e) { throw new Error('invalid X25519 public key'); }
+}
+
 /* ---------- HPKE, base mode only (RFC 9180) ---------- */
 const KEM_ID = concat(utf8('KEM'), u16(0x0020));
 const HPKE_ID = concat(utf8('HPKE'), u16(0x0020), u16(0x0001), u16(0x0001));
@@ -552,6 +560,8 @@ async function checkKeyPackage(kp, now) {
   if (BigInt(now) < leaf.notBefore || BigInt(now) > leaf.notAfter) fail('outside its lifetime');
   if (kp.initKey.length !== 32 || leaf.encryptionKey.length !== 32) fail('bad public key length');
   if (equal(kp.initKey, leaf.encryptionKey)) fail('init key reuses encryption key');
+  await checkPublicKey(kp.initKey);
+  await checkPublicKey(leaf.encryptionKey);
   const caps = leaf.capabilities;
   if (!caps.versions.includes(1) || !caps.cipherSuites.includes(SUITE) ||
       !caps.credentials.includes(leaf.credential.credentialType)) fail('capabilities do not match');
@@ -652,6 +662,7 @@ async function validateTree(t, groupId) {
     const node = t[x];
     if (!node) continue;
     unique(encryptionKeys, publicKeyOf(node));
+    await checkPublicKey(publicKeyOf(node));
     if (node.nodeType === 1) {
       const leaf = node.leafNode;
       unique(signatureKeys, leaf.signatureKey);
@@ -799,6 +810,7 @@ async function mergeUpdatePath(t, sender, updatePath, groupId) {
   const newKeys = [leafNode.encryptionKey, ...nodes.map(node => node.encryptionKey)];
   if (newKeys.some(k => k.length !== 32)) fail('bad public key length');
   checkFresh(t, newKeys);
+  for (const key of newKeys) await checkPublicKey(key);
   if (t.some((node, x) => node && x % 2 === 0 && x !== sender * 2 &&
       equal(node.leafNode.signatureKey, leafNode.signatureKey))) fail('signature key in use');
   const applied = await applyPath(t, sender, nodes.map(node => node.encryptionKey));
@@ -862,6 +874,7 @@ async function applyProposals({ tree: t, items, committer, groupId, extensions =
         if (leaf.leafNodeSource !== 2) fail('Update has wrong leaf node source');
         if (leaf.encryptionKey.length !== 32 || equal(leaf.encryptionKey, t[sender * 2].leafNode.encryptionKey))
           fail('Update must bring a new encryption key');
+        await checkPublicKey(leaf.encryptionKey);
         if (!await verifyWithLabel(leaf.signatureKey, 'LeafNodeTBS', leafTBS(leaf, groupId, sender), leaf.signature))
           fail('bad Update signature');
         break;
