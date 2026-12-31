@@ -27,14 +27,16 @@ function show() {
   $('form').hidden = false;
   say('Connected. Both tabs should show the same code.');
 }
+// nothing is saved in this demo, so a key per tab is enough
+const storageKey = crypto.getRandomValues(new Uint8Array(32));
 const run = task => { queue = queue.then(task).catch(e => say('Error: ' + e.message)); };
 
 async function start(name) {
   role = name;
   $('alice').disabled = $('bob').disabled = true;
-  me = await mls.createKeyPackage(name);
+  me = await mls.createKeyPackage(name, storageKey);
   if (role === 'alice') {
-    group = await mls.createGroup('demo room', me);
+    group = await mls.createGroup('demo room', me, storageKey);
     say('Group created. Now choose Bob in another tab.');
   } else {
     say('Asking Alice to add me...');
@@ -48,7 +50,7 @@ wire.onmessage = ({ data }) => run(async () => {
     wire.postMessage({ type: 'welcome', bytes: step.welcome });
     show();
   } else if (data.type === 'welcome' && role === 'bob' && !group) {
-    group = await mls.joinGroup(data.bytes, me);
+    group = await mls.joinGroup(data.bytes, me, storageKey);
     show();
   } else if (data.type === 'message' && group) {
     const got = await group.process(data.bytes);

@@ -10,15 +10,16 @@ Ciphersuite `0x0001` only (X25519, AES-128-GCM, SHA-256, Ed25519).
 
 ```js
 const enc = new TextEncoder();
-const alice = await mls.createKeyPackage('alice');
-const bob = await mls.createKeyPackage('bob');
+const key = crypto.getRandomValues(new Uint8Array(32)); // keep yours somewhere safe
+const alice = await mls.createKeyPackage('alice', key);
+const bob = await mls.createKeyPackage('bob', key); // on a real device, Bob has his own key
 
-let a = await mls.createGroup('my room', alice);
+let a = await mls.createGroup('my room', alice, key);
 const step = await a.commit({ add: [bob.keyPackage] });
 await a.destroy();
 a = step.group; // only once your server has accepted step.commit
 
-const b = await mls.joinGroup(step.welcome, bob);
+const b = await mls.joinGroup(step.welcome, bob, key);
 a.safetyCode() === b.safetyCode(); // true
 
 const got = await b.process(await a.encrypt(enc.encode('hi'))); // got.data
@@ -36,7 +37,7 @@ const got = await b.process(await a.encrypt(enc.encode('hi'))); // got.data
 
 ## Rules
 
-- `secrets` from `createKeyPackage` is private and **not encrypted**.
+- `secrets` from `createKeyPackage` is encrypted under your storage key. Delete it once you have joined.
 - Your app must verify identities and decide who may add or remove whom.
 - Pass `approve(change)` to `process()` and `commit()` to do that. It gets
   `{ committer, proposals, added, removed, changed }` and must return `true`. Without it, `process()`
@@ -47,8 +48,7 @@ const got = await b.process(await a.encrypt(enc.encode('hi'))); // got.data
 
 ```sh
 git clone https://github.com/mlswg/mls-implementations
-node test/vectors.js mls-implementations/test-vectors
-node test/hostile.js mls-implementations/test-vectors
+VECTORS=mls-implementations/test-vectors node --test test.js
 ```
 
 Passing on 2026-12-31 with Node 22 and test vectors at commit `66e31c5`. `demo.html` (two tabs) was run in Chrome 159.
@@ -73,3 +73,18 @@ Passing on 2026-12-31 with Node 22 and test vectors at commit `66e31c5`. `demo.h
 - [ ] Wider fuzzing: group operations, not only decoders
 - [ ] Review secret wiping
 - [ ] Independent security review
+
+## Saving state
+
+`createIdentity(name)` makes a long-term signing identity; pass it to `createKeyPackage(identity, key)`.
+`identity.save(key)` / `loadIdentity(blob, key)` and `group.save(key)` / `loadGroup(blob, key)`
+encrypt under your 32-byte key.
+
+Call `await group.saveTo(key, write)` (again after every load) so state is stored before
+`encrypt()`, `process()` or `commit()` returns. `write` must write to a temporary file, flush,
+then rename. After your server accepts your own commit, call `await step.group.flush()`. To survive
+a crash before that, also store `step.group.save(key)` separately. If `process()` fails to write,
+reload the last saved state and process the message again.
+
+Not handled: rollback detection (backups, snapshots, copied or swapped files), two processes using
+one state, and secrets in memory, which JavaScript cannot reliably wipe.
