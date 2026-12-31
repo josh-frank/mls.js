@@ -1141,7 +1141,7 @@ class Group {
   }
 
   async _next({ tree: newTree, context, secrets, privateKeys, confirmationTag }) {
-    const resumption = new Map(this.resumption).set(context.epoch.toString(), secrets.resumptionPsk);
+    const resumption = new Map(this.resumption).set(context.epoch.toString(), secrets.resumptionPsk.slice());
     for (const epoch of resumption.keys()) if (resumption.size > 5) resumption.delete(epoch);
     return new Group({ tree: newTree, context, secrets, privateKeys, resumption, leafIndex: this.leafIndex,
       signaturePriv: this.signaturePriv.slice(),
@@ -1233,7 +1233,7 @@ async function createGroup(groupId, me) {
   const tag = await hmac(secrets.confirmationKey, empty);
   return new Group({ tree: t, context, secrets, leafIndex: 0, signaturePriv: s.signaturePriv,
     privateKeys: new Map([[0, s.encryptionPriv]]), interim: await interimHash(empty, tag),
-    resumption: new Map([['0', secrets.resumptionPsk]]) });
+    resumption: new Map([['0', secrets.resumptionPsk.slice()]]) });
 }
 
 /* Join from a Welcome blob. Afterwards check members(): a valid Welcome proves who is in the
@@ -1291,7 +1291,7 @@ async function joinGroup(welcomeBytes, me, { ratchetTree, psks = [] } = {}) {
   wipe(prk, member, welcomeSecret, gs.joinerSecret, s.initPriv);
   return new Group({ tree: t, context, secrets, leafIndex, signaturePriv: s.signaturePriv, privateKeys,
     interim: await interimHash(context.confirmedTranscriptHash, info.confirmationTag),
-    resumption: new Map([[context.epoch.toString(), secrets.resumptionPsk]]) });
+    resumption: new Map([[context.epoch.toString(), secrets.resumptionPsk.slice()]]) });
 }
 
 return {
