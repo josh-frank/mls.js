@@ -163,6 +163,83 @@ test('an identity change is refused unless approved', async () => {
   await assert.rejects((await mls.joinGroup(welcome, bobKeys)).process(commit), /rejected by application/);
 });
 
+/* ---------- identity and persistence ---------- */
+const KEY = new Uint8Array(32).fill(7), OTHER_KEY = new Uint8Array(32).fill(8);
+const text = s => new TextEncoder().encode(s);
+
+test('an identity keeps its signature key across key packages and reloads', async () => {
+  const alice = await mls.createIdentity('alice');
+  const again = await mls.loadIdentity(await alice.save(KEY), KEY);
+  const [one, two] = await Promise.all([alice, again].map(async who =>
+    m.decode(m.codecs.MLSMessage, (await mls.createKeyPackage(who)).keyPackage).keyPackage));
+  assert.deepStrictEqual(one.leafNode.signatureKey, two.leafNode.signatureKey);
+  assert.notDeepStrictEqual(one.initKey, two.initKey);
+  assert.notDeepStrictEqual(one.leafNode.encryptionKey, two.leafNode.encryptionKey);
+});
+
+test('saving needs the right 32-byte key', async () => {
+  const { alice } = await pair();
+  await assert.rejects(alice.save(), /32 bytes/);
+  await assert.rejects(alice.save(new Uint8Array(16)), /32 bytes/);
+  const blob = await alice.save(KEY);
+  await assert.rejects(mls.loadGroup(blob, OTHER_KEY), /wrong storage key/);
+  await assert.rejects(mls.loadIdentity(blob, KEY), /not a saved identity/);
+});
+
+test('a restored group carries on, including skipped messages', async () => {
+  const { alice, bob } = await pair();
+  const first = await alice.encrypt(text('1')), second = await alice.encrypt(text('2'));
+  await bob.process(second);
+  const a = await mls.loadGroup(await alice.save(KEY), KEY);
+  const b = await mls.loadGroup(await bob.save(KEY), KEY);
+  assert.deepStrictEqual((await b.process(first)).data, text('1'));
+  await assert.rejects(b.process(second), /already used/);
+  assert.deepStrictEqual((await b.process(await a.encrypt(text('3')))).data, text('3'));
+  await commitAndFollow(a, b);
+});
+
+test('a pending proposal survives a restore', async () => {
+  const { alice, bob } = await pair();
+  await propose(bob, alice, { proposalType: 3, removed: 99 });
+  assert.strictEqual((await mls.loadGroup(await alice.save(KEY), KEY)).proposals.size, 1);
+});
+
+test('state is written before encrypt() returns, and a failed write releases nothing', async () => {
+  const { alice, bob } = await pair();
+  let stored, full = false;
+  await alice.saveTo(KEY, async blob => { if (full) throw new Error('disk full'); stored = blob; });
+  await bob.process(await alice.encrypt(text('1')));
+  // restart from what was written: it must not reuse a generation
+  const restored = await mls.loadGroup(stored, KEY);
+  assert.deepStrictEqual((await bob.process(await restored.encrypt(text('2')))).data, text('2'));
+  full = true;
+  await assert.rejects(alice.encrypt(text('3')), /disk full/);
+  full = false;
+  await alice.encrypt(text('4'));
+});
+
+test('slow writes cannot overtake each other', async () => {
+  const { alice } = await pair();
+  let stored, delay = 30;
+  await alice.saveTo(KEY, async blob => {
+    await new Promise(r => setTimeout(r, delay = Math.max(0, delay - 10)));
+    stored = blob;
+  });
+  await Promise.all([1, 2, 3].map(() => alice.encrypt(text('x'))));
+  assert.strictEqual((await mls.loadGroup(stored, KEY)).sent.application, 3);
+});
+
+test('an old epoch cannot overwrite a newer one', async () => {
+  const { alice } = await pair();
+  let stored;
+  await alice.saveTo(KEY, async blob => { stored = blob; });
+  const { group } = await alice.commit();
+  assert.strictEqual((await mls.loadGroup(stored, KEY)).epoch, alice.epoch);
+  await group.flush();
+  await assert.rejects(alice.encrypt(text('late')), /newer epoch/);
+  assert.strictEqual((await mls.loadGroup(stored, KEY)).epoch, group.epoch);
+});
+
 /* ---------- the existing suites ---------- */
 // they require('../mls.js'), so run each as if it lived in test/
 for (const file of ['vectors.js', 'hostile.js'])

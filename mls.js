@@ -518,13 +518,73 @@ const SECRETS_FORMAT = 1;
 const KeyPackageSecrets = struct(['format', U8], ['initPriv', BYTES], ['encryptionPriv', BYTES],
   ['signaturePriv', BYTES], ['keyPackage', BYTES]);
 
-/* identity: string or bytes. Resolves to two blobs:
+/* ---------- storage: everything written out is encrypted under the caller's 32-byte key ---------- */
+const toBase64 = bytes => btoa(Array.from(bytes, b => String.fromCharCode(b)).join(''));
+const fromBase64 = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+// JSON that keeps bytes, bigints, Maps and undefined; no object in our state has a '$' key
+const pack = value => {
+  if (value === undefined) return { $u: 0 };
+  if (typeof value === 'bigint') return { $n: value.toString() };
+  if (value === null || typeof value !== 'object') return value;
+  if (value instanceof Uint8Array) return { $b: toBase64(value) };
+  if (value instanceof Map) return { $m: [...value].map(pack) };
+  if (Array.isArray(value)) return Array.from(value, pack); // Array.from visits holes too
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, pack(v)]));
+};
+const unpack = value => {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(unpack);
+  if ('$u' in value) return undefined;
+  if ('$n' in value) return BigInt(value.$n);
+  if ('$b' in value) return fromBase64(value.$b);
+  if ('$m' in value) return new Map(value.$m.map(unpack));
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, unpack(v)]));
+};
+function checkStorageKey(key) {
+  if (!(key instanceof Uint8Array) || key.length !== 32) throw new TypeError('storage key must be 32 bytes');
+}
+// the kind is authenticated, so one sort of blob can't be loaded as another
+async function seal(kind, key, text) {
+  const nonce = crypto.getRandomValues(new Uint8Array(NN)), plain = utf8(text);
+  const sealed = await aead('encrypt', key, nonce, utf8('mls.js v1 ' + kind), plain);
+  wipe(plain);
+  return concat(nonce, sealed);
+}
+async function unseal(kind, key, blob) {
+  checkStorageKey(key);
+  let plain;
+  try { plain = await aead('decrypt', key, blob.slice(0, NN), utf8('mls.js v1 ' + kind), blob.slice(NN)); }
+  catch (e) { throw new Error('wrong storage key, or not a saved ' + kind); }
+  const value = unpack(JSON.parse(new TextDecoder().decode(plain)));
+  wipe(plain);
+  return value;
+}
+
+/* ---------- long-term identity ---------- */
+class Identity {
+  constructor({ identity, signatureKey, signaturePriv }) {
+    Object.assign(this, { identity, signatureKey, signaturePriv });
+  }
+  async save(key) {
+    checkStorageKey(key);
+    return seal('identity', key, JSON.stringify(pack({ ...this })));
+  }
+}
+async function createIdentity(name) {
+  if (typeof name === 'string') name = utf8(name);
+  if (!(name instanceof Uint8Array)) throw new TypeError('identity must be a string or bytes');
+  const { pub, priv } = await generateKeys('Ed25519', ['sign', 'verify']);
+  return new Identity({ identity: name.slice(), signatureKey: pub, signaturePriv: priv });
+}
+const loadIdentity = async (blob, key) => new Identity(await unseal('identity', key, blob));
+
+/* who: an Identity, or a string or bytes for a throwaway one. Resolves to two blobs:
  *   keyPackage - public; give it to whoever will add you. Use it once.
  *   secrets    - PRIVATE; store it encrypted until you have joined. */
-async function createKeyPackage(identity, { lifetimeSeconds = 90 * 86400 } = {}) {
-  if (typeof identity === 'string') identity = utf8(identity);
-  if (!(identity instanceof Uint8Array)) throw new TypeError('identity must be a string or bytes');
-  const signature = await generateKeys('Ed25519', ['sign', 'verify']);
+async function createKeyPackage(who, { lifetimeSeconds = 90 * 86400 } = {}) {
+  const { identity, signatureKey, signaturePriv } =
+    who instanceof Identity ? who : await createIdentity(who);
+  const signature = { pub: signatureKey, priv: signaturePriv };
   const encryption = await generateKeys('X25519', ['deriveBits']);
   const init = await generateKeys('X25519', ['deriveBits']);
   const now = Math.floor(Date.now() / 1000);
@@ -1031,6 +1091,39 @@ class Group {
     this.secrets.encryptionSecret.fill(0); // the secret tree has its own copy
   }
   get epoch() { return this.context.epoch; }
+
+  /* A snapshot of everything needed to carry on. It waits for encrypts and decrypts in progress. */
+  async save(key) {
+    checkStorageKey(key);
+    const run = this.secretTree.queue.then(() => {
+      if (this.destroyed) throw new Error('group was destroyed');
+      const { sink, secretTree: { n, nodes, ratchets }, destroyed, ...state } = this;
+      return JSON.stringify(pack({ ...state, secretTree: { n, nodes, ratchets } }));
+    });
+    this.secretTree.queue = run.then(() => {}, () => {});
+    return seal('group', key, await run);
+  }
+
+  /* From now on, state is passed to write(blob) before encrypt(), process() and commit() return.
+   * write must resolve only once the blob is durably stored. */
+  async saveTo(key, write) {
+    checkStorageKey(key);
+    this.sink = { key: key.slice(), write, queue: Promise.resolve(), epoch: this.epoch };
+    await this.flush();
+  }
+
+  // one write at a time, and never an older epoch over a newer one
+  async flush() {
+    const { sink } = this;
+    if (!sink) return;
+    const run = sink.queue.then(async () => {
+      if (this.epoch < sink.epoch) throw new Error('a newer epoch has already been saved');
+      await sink.write(await this.save(sink.key));
+      sink.epoch = this.epoch;
+    });
+    sink.queue = run.then(() => {}, () => {});
+    return run;
+  }
   members() {
     return this.tree.flatMap((node, x) => node && x % 2 === 0 ? [{ leafIndex: x / 2,
       identity: node.leafNode.credential.identity && node.leafNode.credential.identity.slice(),
@@ -1074,7 +1167,9 @@ class Group {
   async encrypt(data) {
     if (this.proposals.size) throw new Error('commit or receive a commit for pending proposals first');
     const content = this._content(1, { applicationData: data });
-    return this._protect(content, await this._sign(content));
+    const message = await this._protect(content, await this._sign(content));
+    await this.flush(); // the key is recorded as used before the ciphertext gets out
+    return message;
   }
 
   _checkHeader(message) {
@@ -1130,7 +1225,14 @@ class Group {
    *   { group, data, sender }  an application message
    *   { group }                a proposal or a commit: use the returned group from now on
    *   { group: null, removed: true }  that commit removed you */
-  async process(bytes, { psks = [], approve = keepsIdentities } = {}) {
+  async process(bytes, options) {
+    const result = await this._process(bytes, options);
+    // a received commit is already part of the group's history, so save the new epoch
+    if (result.group) await result.group.flush();
+    return result;
+  }
+
+  async _process(bytes, { psks = [], approve = keepsIdentities } = {}) {
     const msg = decode(MLSMessage, bytes);
     if (msg.version !== 1 || msg.wireFormat > 2) throw new Error('not a group message');
     const opened = msg.wireFormat === 1 ? await this._openPublic(msg.publicMessage)
@@ -1188,6 +1290,7 @@ class Group {
     const resumption = new Map(this.resumption).set(context.epoch.toString(), secrets.resumptionPsk.slice());
     for (const epoch of resumption.keys()) if (resumption.size > 5) resumption.delete(epoch);
     return new Group({ tree: newTree, context, secrets, privateKeys, resumption, leafIndex: this.leafIndex,
+      sink: this.sink,
       signaturePriv: this.signaturePriv.slice(),
       interim: await interimHash(context.confirmedTranscriptHash, confirmationTag) });
   }
@@ -1276,11 +1379,13 @@ class Group {
     wipe(secrets.joinerSecret, secrets.welcomeSecret, path.commitSecret, ...path.pathSecrets.values());
     const group = await this._next({ tree: path.tree, context, secrets,
       privateKeys: path.privateKeys, confirmationTag });
+    await this.flush(); // still the old epoch: the server may reject this commit
     return { group, commit, welcome };
   }
 
   // wipes this epoch's secrets. The Group is unusable afterwards.
   async destroy() {
+    this.destroyed = true;
     await this.secretTree.wipe();
     wipe(this.signaturePriv, ...Object.values(this.secrets),
       ...this.resumption.values(), ...this.privateKeys.values());
@@ -1291,6 +1396,12 @@ function openSecrets(blob) {
   const s = decode(KeyPackageSecrets, blob);
   if (s.format !== SECRETS_FORMAT) throw new Error('unknown secrets format');
   return { ...s, kp: decode(MLSMessage, s.keyPackage).keyPackage };
+}
+
+async function loadGroup(blob, key) {
+  const { secretTree, ...state } = await unseal('group', key, blob);
+  return new Group({ ...state, secretTree:
+    Object.assign(Object.create(SecretTree.prototype), secretTree, { queue: Promise.resolve() }) });
 }
 
 // me: what createKeyPackage() returned
@@ -1369,6 +1480,7 @@ async function joinGroup(welcomeBytes, me, { ratchetTree, psks = [] } = {}) {
 
 return {
   createKeyPackage, readKeyPackage, createGroup, joinGroup, Group,
+  createIdentity, loadIdentity, loadGroup, Identity,
   // exposed for tests while sketching
   internal: {
     codecs: { ...codecs, KeyPackageSecrets }, decode, pskSecretFrom,
