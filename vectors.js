@@ -59,6 +59,73 @@ const tests = {
     await assert.rejects(mls.readKeyPackage(bad), /bad signature/);
     await assert.rejects(mls.readKeyPackage(keyPackage, { now: 1 }), /lifetime/);
   },
+  async 'tree-operations'() {
+    for (const v of suite1('tree-operations')) {
+      const before = m.decodeRatchetTree(h(v.tree_before));
+      eq(await m.treeHash(before), v.tree_hash_before, 'hash before');
+      const p = m.decode(m.codecs.Proposal, h(v.proposal));
+      const after = p.proposalType === 1 ? m.addLeaf(before, p.keyPackage.leafNode).tree
+        : p.proposalType === 2 ? m.updateLeaf(before, v.proposal_sender, p.leafNode)
+        : m.removeLeaf(before, p.removed);
+      eq(m.encodeRatchetTree(after), v.tree_after, 'tree after');
+      eq(await m.treeHash(after), v.tree_hash_after, 'hash after');
+    }
+  },
+  async 'tree-validation'() {
+    for (const v of suite1('tree-validation')) {
+      const t = m.decodeRatchetTree(h(v.tree));
+      eq(m.encodeRatchetTree(t), v.tree);
+      for (let i = 0; i < t.length; i++) {
+        assert.deepStrictEqual(m.resolution(t, i), v.resolutions[i]);
+        eq(await m.treeHash(t, i), v.tree_hashes[i], 'tree hash ' + i);
+      }
+      await m.validateTree(t, h(v.group_id));
+      const i = t.findIndex((node, x) => node && x % 2);
+      if (i >= 0) {
+        const bad = t.slice(), p = bad[i].parentNode, key = p.encryptionKey.slice();
+        key[0] ^= 1;
+        bad[i] = { nodeType: 2, parentNode: { ...p, encryptionKey: key } };
+        await assert.rejects(m.validateTree(bad, h(v.group_id)), /parent hash/);
+      }
+    }
+  },
+  async 'treekem'() {
+    for (const v of suite1('treekem')) {
+      const t = m.decodeRatchetTree(h(v.ratchet_tree)), groupId = h(v.group_id);
+      const groupContext = { groupId, epoch: v.epoch, extensions: [],
+        confirmedTranscriptHash: h(v.confirmed_transcript_hash) };
+      await m.validateTree(t, groupId);
+      const members = new Map();
+      for (const leaf of v.leaves_private) {
+        const keys = new Map([[leaf.index * 2, h(leaf.encryption_priv)]]);
+        for (const s of leaf.path_secrets) keys.set(s.node, (await m.nodeKeys(h(s.path_secret))).priv);
+        for (const [x, priv] of keys)
+          eq(await m.x25519PublicKey(priv), Buffer.from(x % 2 ? t[x].parentNode.encryptionKey
+            : t[x].leafNode.encryptionKey).toString('hex'), 'private state');
+        members.set(leaf.index, { keys, signaturePriv: h(leaf.signature_priv) });
+      }
+      for (const u of v.update_paths) {
+        const updatePath = m.decode(m.codecs.UpdatePath, h(u.update_path));
+        const process = (receiver, path) => m.processUpdatePath({ tree: t, sender: u.sender, receiver,
+          updatePath: path, privateKeys: members.get(receiver).keys, groupContext });
+        const others = [...members.keys()].filter(j => j !== u.sender);
+        for (const j of others) {
+          const got = await process(j, updatePath);
+          eq(got.pathSecret, u.path_secrets[j], 'path secret');
+          eq(got.commitSecret, u.commit_secret, 'commit secret');
+          eq(await m.treeHash(got.tree), u.tree_hash_after, 'tree hash after');
+        }
+        // and the other direction: we create, everyone else processes
+        const mine = await m.createUpdatePath({ tree: t, sender: u.sender,
+          signaturePriv: members.get(u.sender).signaturePriv, groupContext });
+        await m.validateTree(mine.tree, groupId);
+        for (const j of others) {
+          const got = await process(j, mine.updatePath);
+          assert.deepStrictEqual(got.commitSecret, mine.commitSecret);
+        }
+      }
+    }
+  },
   async 'crypto-basics'() {
     for (const v of suite1('crypto-basics')) {
       let t = v.ref_hash; eq(await m.refHash(t.label, h(t.value)), t.out, 'ref_hash');
@@ -113,7 +180,7 @@ const tests = {
 (async () => {
   assert(suite1('welcome').length, 'no welcome vectors');
   for (const [name, run] of Object.entries(tests)) {
-    if (['crypto-basics', 'key-schedule', 'secret-tree'].includes(name)) assert(suite1(name).length, 'no vectors: ' + name);
+    if (['crypto-basics', 'key-schedule', 'secret-tree', 'tree-operations', 'tree-validation', 'treekem'].includes(name)) assert(suite1(name).length, 'no vectors: ' + name);
     await run();
     console.log('ok', name);
   }

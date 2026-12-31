@@ -7,7 +7,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
 'use strict';
 
-const subtle = globalThis.crypto.subtle;
+const crypto = globalThis.crypto, subtle = crypto.subtle;
 const SUITE = 0x0001; // MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519
 const NH = 32, NK = 16, NN = 12;
 
@@ -394,7 +394,7 @@ const MLSMessage = join(
   }));
 
 const codecs = {
-  MLSMessage, KeyPackage, LeafNode, RatchetTree, GroupSecrets, Add, Update, Remove, PreSharedKey,
+  Proposal, UpdatePath, MLSMessage, KeyPackage, LeafNode, RatchetTree, GroupSecrets, Add, Update, Remove, PreSharedKey,
   ReInit, ExternalInit, GroupContextExtensions, Commit, GroupContext, GroupInfo, Welcome,
 };
 function decode(c, bytes) {
@@ -465,6 +465,272 @@ async function readKeyPackage(bytes, { now = Math.floor(Date.now() / 1000) } = {
   return kp;
 }
 
+/* ---------- ratchet tree (sections 4 and 7) ----------
+ * In memory: an array of 2^d*2-1 slots, each null (blank) or a Node. Leaf i sits at index 2i.
+ * Nothing here mutates its input. */
+const leafCount = t => (t.length + 1) / 2;
+const isLeafIndex = x => x % 2 === 0;
+const publicKeyOf = node => node.nodeType === 1 ? node.leafNode.encryptionKey : node.parentNode.encryptionKey;
+const parentHashOf = node => node.nodeType === 2 ? node.parentNode.parentHash
+  : node.leafNode.leafNodeSource === 3 ? node.leafNode.parentHash : null;
+const covers = (x, y) => Math.abs(x - y) < 2 ** level(x); // is y in the subtree of x?
+
+function directPath(x, n) {
+  const out = [];
+  for (let p = tree.parent(x, n); p !== null; p = tree.parent(p, n)) out.push(p);
+  return out;
+}
+function resolution(t, x) {
+  const node = t[x];
+  if (node) return node.nodeType === 2 ? [x, ...node.parentNode.unmergedLeaves.map(i => i * 2)] : [x];
+  if (isLeafIndex(x)) return [];
+  return [...resolution(t, tree.left(x)), ...resolution(t, tree.right(x))];
+}
+// direct path of a leaf, minus nodes whose other child has nobody under it
+function filteredDirectPath(t, leaf) {
+  const out = [];
+  let child = leaf * 2;
+  for (const node of directPath(child, leafCount(t))) {
+    const copath = child < node ? tree.right(node) : tree.left(node);
+    if (resolution(t, copath).length) out.push({ node, copath });
+    child = node;
+  }
+  return out;
+}
+
+async function treeHash(t, x = tree.root(leafCount(t)), exclude = new Set()) {
+  let node = t[x];
+  if (isLeafIndex(x)) {
+    if (exclude.has(x / 2)) node = null;
+    return hash(concat(u8(1), u32(x / 2), optional(LeafNode).write(node && node.leafNode)));
+  }
+  let parent = node && node.parentNode;
+  if (parent && exclude.size)
+    parent = { ...parent, unmergedLeaves: parent.unmergedLeaves.filter(i => !exclude.has(i)) };
+  return hash(concat(u8(2), optional(ParentNode).write(parent),
+    vec(await treeHash(t, tree.left(x), exclude)), vec(await treeHash(t, tree.right(x), exclude))));
+}
+// the parent_hash that a child of p must carry, where `sibling` is p's other child
+async function parentHash(t, p, sibling) {
+  const { encryptionKey, parentHash: above, unmergedLeaves } = t[p].parentNode;
+  return hash(concat(vec(encryptionKey), vec(above),
+    vec(await treeHash(t, sibling, new Set(unmergedLeaves)))));
+}
+
+function encodeRatchetTree(t) {
+  let end = t.length;
+  while (end && !t[end - 1]) end--;
+  return RatchetTree.write(t.slice(0, end));
+}
+function decodeRatchetTree(bytes) {
+  const nodes = decode(RatchetTree, bytes);
+  if (!nodes.length || !nodes[nodes.length - 1]) throw new Error('invalid tree: empty or trailing blank');
+  let width = 1;
+  while (width < nodes.length) width = width * 2 + 1;
+  while (nodes.length < width) nodes.push(null);
+  nodes.forEach((node, x) => {
+    if (node && node.nodeType !== (isLeafIndex(x) ? 1 : 2)) throw new Error('invalid tree: node in wrong place');
+  });
+  return nodes;
+}
+
+const leafTBS = (leafNode, groupId, leafIndex) => leafNode.leafNodeSource === 1
+  ? LeafNodeContent.write(leafNode)
+  : concat(LeafNodeContent.write(leafNode), vec(groupId), u32(leafIndex));
+
+/* Structural checks a new member runs on a tree (12.4.3.1). The caller still has to check
+ * the tree hash against GroupInfo, and capabilities, lifetimes and credentials. */
+async function validateTree(t, groupId) {
+  const fail = why => { throw new Error('invalid tree: ' + why); };
+  const n = leafCount(t), encryptionKeys = new Set(), signatureKeys = new Set();
+  const unique = (set, key) => {
+    const s = key.join();
+    if (set.has(s)) fail('duplicate key');
+    set.add(s);
+  };
+  for (let x = 0; x < t.length; x++) {
+    const node = t[x];
+    if (!node) continue;
+    unique(encryptionKeys, publicKeyOf(node));
+    if (node.nodeType === 1) {
+      const leaf = node.leafNode;
+      unique(signatureKeys, leaf.signatureKey);
+      if (!await verifyWithLabel(leaf.signatureKey, 'LeafNodeTBS', leafTBS(leaf, groupId, x / 2), leaf.signature))
+        fail('bad leaf signature at leaf ' + x / 2);
+      continue;
+    }
+    const unmerged = node.parentNode.unmergedLeaves;
+    unmerged.forEach((leaf, i) => {
+      if ((i && unmerged[i - 1] >= leaf) || !covers(x, leaf * 2) || !t[leaf * 2]) fail('bad unmerged leaf');
+      for (const between of directPath(leaf * 2, n)) {
+        if (between === x) break;
+        if (t[between] && !t[between].parentNode.unmergedLeaves.includes(leaf)) fail('unmerged leaf skipped');
+      }
+    });
+    // parent hash validity (7.9.2): some node below must chain up to this one
+    let chained = false;
+    for (const [child, sibling] of [[tree.left(x), tree.right(x)], [tree.right(x), tree.left(x)]]) {
+      const expected = await parentHash(t, x, sibling);
+      const res = resolution(t, child);
+      for (const d of res) {
+        const actual = parentHashOf(t[d]);
+        const rest = res.filter(y => y !== d);
+        const added = unmerged.map(i => i * 2).filter(y => covers(child, y));
+        if (actual && equal(actual, expected) && rest.length === added.length &&
+            rest.every(y => added.includes(y))) chained = true;
+      }
+    }
+    if (!chained) fail('parent hash mismatch at node ' + x);
+  }
+}
+
+/* ---------- tree changes made by proposals (section 7) ---------- */
+function blankPath(t, leaf) {
+  for (const x of directPath(leaf * 2, leafCount(t))) t[x] = null;
+}
+function checkMember(t, leaf) {
+  if (!Number.isInteger(leaf) || leaf < 0 || leaf * 2 >= t.length || !t[leaf * 2])
+    throw new Error('no member at leaf ' + leaf);
+}
+function addLeaf(t, leafNode) {
+  let out = t.slice(), index = 0;
+  while (index * 2 < out.length && out[index * 2]) index++;
+  if (index * 2 >= out.length) out = out.concat(new Array(out.length + 1).fill(null)); // double it
+  for (const x of directPath(index * 2, leafCount(out))) {
+    if (!out[x]) continue;
+    const p = out[x].parentNode;
+    out[x] = { nodeType: 2, parentNode: { ...p, unmergedLeaves: [...p.unmergedLeaves, index].sort((a, b) => a - b) } };
+  }
+  out[index * 2] = { nodeType: 1, leafNode };
+  return { tree: out, index };
+}
+function updateLeaf(t, leaf, leafNode) {
+  checkMember(t, leaf);
+  const out = t.slice();
+  blankPath(out, leaf);
+  out[leaf * 2] = { nodeType: 1, leafNode };
+  return out;
+}
+function removeLeaf(t, leaf) {
+  checkMember(t, leaf);
+  let out = t.slice();
+  blankPath(out, leaf);
+  out[leaf * 2] = null;
+  // shrink while the whole right half has no members
+  while (out.length > 1 && out.slice((out.length + 1) / 2).every((node, i) => i % 2 || !node))
+    out = out.slice(0, (out.length - 1) / 2);
+  return out;
+}
+
+/* ---------- TreeKEM (sections 7.4 to 7.6) ----------
+ * `privateKeys` is a Map from node index to X25519 private key: what one member knows. */
+const nodeKeys = async pathSecret => deriveKeyPair(await deriveSecret(pathSecret, 'node'));
+
+// writes the new public keys and parent hashes into a copy of the tree
+async function applyPath(t, sender, publicKeys) {
+  const path = filteredDirectPath(t, sender), out = t.slice();
+  blankPath(out, sender);
+  let above = empty; // the root's parent_hash
+  for (let i = path.length - 1; i >= 0; i--) {
+    out[path[i].node] = { nodeType: 2,
+      parentNode: { encryptionKey: publicKeys[i], parentHash: above, unmergedLeaves: [] } };
+    above = await parentHash(out, path[i].node, path[i].copath);
+  }
+  return { tree: out, path, leafParentHash: above };
+}
+function checkFresh(t, keys) {
+  const seen = new Set(t.filter(Boolean).map(node => publicKeyOf(node).join()));
+  for (const key of keys) {
+    if (seen.has(key.join())) throw new Error('invalid update path: reused public key');
+    seen.add(key.join());
+  }
+}
+async function contextFor(groupContext, newTree) {
+  return GroupContext.write({ version: 1, cipherSuite: SUITE, extensions: [], ...groupContext,
+    treeHash: await treeHash(newTree) });
+}
+
+/* groupContext: { groupId, epoch, confirmedTranscriptHash, extensions }.
+ * addedLeaves: leaves added by this same commit; they learn secrets from Welcome instead. */
+async function createUpdatePath({ tree: t, sender, signaturePriv, groupContext, addedLeaves = [] }) {
+  checkMember(t, sender);
+  const path = filteredDirectPath(t, sender), secrets = [], keys = [];
+  let secret = crypto.getRandomValues(new Uint8Array(NH));
+  for (let i = 0; i < path.length; i++) {
+    secrets.push(secret);
+    keys.push(await nodeKeys(secret));
+    secret = await deriveSecret(secret, 'path');
+  }
+  // after the loop `secret` is one step past the last path secret
+  const commitSecret = secret;
+  const applied = await applyPath(t, sender, keys.map(k => k.pub));
+  const leafKeys = await generateKeys('X25519', ['deriveBits']);
+  const { notBefore, notAfter, signature, ...old } = t[sender * 2].leafNode;
+  const leafNode = { ...old, encryptionKey: leafKeys.pub, leafNodeSource: 3, parentHash: applied.leafParentHash };
+  leafNode.signature = await signWithLabel(signaturePriv, 'LeafNodeTBS', leafTBS(leafNode, groupContext.groupId, sender));
+  applied.tree[sender * 2] = { nodeType: 1, leafNode };
+
+  const context = await contextFor(groupContext, applied.tree);
+  const added = new Set(addedLeaves.map(i => i * 2));
+  const nodes = [];
+  for (let i = 0; i < path.length; i++) {
+    const encryptedPathSecret = [];
+    for (const x of resolution(t, path[i].copath).filter(x => !added.has(x)))
+      encryptedPathSecret.push(await encryptWithLabel(publicKeyOf(t[x]), 'UpdatePathNode', context, secrets[i]));
+    nodes.push({ encryptionKey: keys[i].pub, encryptedPathSecret });
+  }
+  const privateKeys = new Map([[sender * 2, leafKeys.priv], ...path.map((p, i) => [p.node, keys[i].priv])]);
+  return { updatePath: { leafNode, nodes }, tree: applied.tree, privateKeys, commitSecret,
+    pathSecrets: new Map(path.map((p, i) => [p.node, secrets[i]])) };
+}
+
+// verifies a received UpdatePath and merges its public half
+async function mergeUpdatePath(t, sender, updatePath, groupId) {
+  const fail = why => { throw new Error('invalid update path: ' + why); };
+  checkMember(t, sender);
+  const { leafNode, nodes } = updatePath;
+  if (nodes.length !== filteredDirectPath(t, sender).length) fail('wrong length');
+  if (leafNode.leafNodeSource !== 3) fail('wrong leaf node source');
+  if (!await verifyWithLabel(leafNode.signatureKey, 'LeafNodeTBS', leafTBS(leafNode, groupId, sender), leafNode.signature))
+    fail('bad leaf signature');
+  checkFresh(t, [leafNode.encryptionKey, ...nodes.map(node => node.encryptionKey)]);
+  const applied = await applyPath(t, sender, nodes.map(node => node.encryptionKey));
+  if (!equal(applied.leafParentHash, leafNode.parentHash)) fail('parent hash mismatch');
+  applied.tree[sender * 2] = { nodeType: 1, leafNode };
+  return applied;
+}
+
+async function processUpdatePath({ tree: t, sender, receiver, updatePath, privateKeys,
+  groupContext, addedLeaves = [] }) {
+  checkMember(t, receiver);
+  if (receiver === sender) throw new Error('cannot process your own update path');
+  const { tree: newTree, path } = await mergeUpdatePath(t, sender, updatePath, groupContext.groupId);
+  // the lowest node on the sender's path that is also above us
+  const at = path.findIndex(p => covers(p.node, receiver * 2));
+  if (at < 0) throw new Error('receiver is not under the update path');
+  const added = new Set(addedLeaves.map(i => i * 2));
+  const targets = resolution(t, path[at].copath).filter(x => !added.has(x));
+  const ciphertexts = updatePath.nodes[at].encryptedPathSecret;
+  if (ciphertexts.length !== targets.length) throw new Error('invalid update path: wrong ciphertext count');
+  const mine = targets.findIndex(x => privateKeys.has(x));
+  if (mine < 0) throw new Error('no private key for this update path');
+  const pathSecret = await decryptWithLabel(privateKeys.get(targets[mine]), 'UpdatePathNode',
+    await contextFor(groupContext, newTree), ciphertexts[mine].kemOutput, ciphertexts[mine].ciphertext);
+
+  // forget keys for nodes the commit replaced, then learn the new ones
+  const replaced = new Set(directPath(sender * 2, leafCount(t)));
+  const known = new Map([...privateKeys].filter(([x]) => !replaced.has(x)));
+  let secret = pathSecret;
+  for (let i = at; i < path.length; i++) {
+    const pair = await nodeKeys(secret);
+    if (!equal(pair.pub, updatePath.nodes[i].encryptionKey))
+      throw new Error('invalid update path: public key does not match path secret');
+    known.set(path[i].node, pair.priv);
+    secret = await deriveSecret(secret, 'path');
+  }
+  return { tree: newTree, privateKeys: known, pathSecret, commitSecret: secret };
+}
+
 /* ---------- public API: the shape we are aiming for ---------- */
 const todo = what => async () => { throw new Error('mls.js: ' + what + ' is not implemented yet'); };
 const createGroup = todo('createGroup');             // (groupId, me) -> Group
@@ -479,6 +745,8 @@ return {
   // exposed for tests while sketching
   internal: {
     codecs, decode,
+    resolution, treeHash, validateTree, encodeRatchetTree, decodeRatchetTree, addLeaf, updateLeaf,
+    removeLeaf, nodeKeys, createUpdatePath, mergeUpdatePath, processUpdatePath,
     concat, vec, u16, u32, u64, Reader, varint, hash, refHash, expandWithLabel, deriveSecret,
     deriveTreeSecret, signWithLabel, verifyWithLabel, encryptWithLabel, decryptWithLabel,
     deriveKeyPair, x25519PublicKey, tree, encodeGroupContext, keySchedule, exportSecret,
