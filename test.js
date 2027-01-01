@@ -302,12 +302,12 @@ test('approve() can reject our own removal', async () => {
 });
 
 // a copy of the library that skips the member check when sending, to play a faulty peer
-function faultyPeer() {
+function faultyPeer(...alsoSkip) {
   const source = fs.readFileSync(path.join(__dirname, 'mls.js'), 'utf8');
   const call = 'checkCapabilities(out, newExtensions);';
   assert(source.includes(call));
   const module = { exports: {} };
-  new Function('module', source.replace(call, ''))(module);
+  new Function('module', [call, ...alsoSkip].reduce((code, line) => code.replace(line, ''), source))(module);
   return module.exports;
 }
 
@@ -348,4 +348,47 @@ test('nothing can be sent after a ReInit commit', async () => {
     await assert.rejects(group.encrypt(new Uint8Array(1)), /reinitialized/);
     await assert.rejects(group.commit(), /reinitialized/);
   }
+});
+
+test('bad KeyPackage extensions are refused', async () => {
+  const { keyPackage, secrets } = await mls.createKeyPackage('alice', KEY);
+  const { signaturePriv } = await m.openSecrets(secrets, KEY);
+  const unlisted = { extensionType: 0xff00, extensionData: new Uint8Array(0) };
+  const repeated = { extensionType: 1, extensionData: new Uint8Array(0) };
+  for (const extensions of [[unlisted], [repeated, repeated]]) {
+    const message = m.decode(m.codecs.MLSMessage, keyPackage);
+    message.keyPackage.extensions = extensions;
+    message.keyPackage.signature = await sign(signaturePriv, 'KeyPackageTBS', m.codecs.KeyPackage, message.keyPackage);
+    await assert.rejects(mls.readKeyPackage(m.codecs.MLSMessage.write(message)), /key package extensions/);
+  }
+});
+
+test('joining a group with a repeated extension is refused', async () => {
+  const peer = faultyPeer("if (new Set(extensionTypes).size !== extensionTypes.length) fail('duplicate group extension');");
+  const a = await mls.createKeyPackage('alice', KEY), b = await mls.createKeyPackage('bob', KEY);
+  const group = await peer.createGroup('g', a, KEY);
+  const repeated = { extensionType: 1, extensionData: new Uint8Array(0) };
+  group.context.extensions = [repeated, repeated];
+  const { welcome } = await group.commit({ add: [b.keyPackage] });
+  await assert.rejects(mls.joinGroup(welcome, b, KEY), /duplicate extension/);
+});
+
+test('a wrong ciphertext count at another level is refused', async () => {
+  const [a, b, c] = await Promise.all(['alice', 'bob', 'carol'].map(n => mls.createKeyPackage(n, KEY)));
+  const keys = await m.openSecrets(a.secrets, KEY), mine = await m.openSecrets(b.secrets, KEY);
+  let tree = [{ nodeType: 1, leafNode: keys.kp.leafNode }];
+  for (const p of [b, c]) tree = m.addLeaf(tree, (await mls.readKeyPackage(p.keyPackage)).leafNode).tree;
+  const groupContext = { groupId: new Uint8Array([1]), epoch: 0, confirmedTranscriptHash: new Uint8Array(0),
+    extensions: [] };
+  const { updatePath } = await m.createUpdatePath({ tree, sender: 0, signaturePriv: keys.signaturePriv, groupContext });
+  updatePath.nodes[1].encryptedPathSecret = []; // bob only reads nodes[0]
+  await assert.rejects(m.processUpdatePath({ tree, sender: 0, receiver: 1, updatePath,
+    privateKeys: new Map([[2, mine.encryptionPriv]]), groupContext }), /ciphertext count/);
+});
+
+test('authenticated data reaches the receiver', async () => {
+  const { alice, bob } = await pair();
+  const authenticatedData = new Uint8Array([1, 2, 3]);
+  const got = await bob.process(await alice.encrypt(new Uint8Array([4]), { authenticatedData }));
+  assert.deepStrictEqual(got.authenticatedData, authenticatedData);
 });

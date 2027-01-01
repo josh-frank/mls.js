@@ -38,14 +38,14 @@ Statuses come from reading the code (with the approve-on-removal patch applied),
 | 7.2 | A maximum LeafNode lifetime is enforced | ❌ | only `notBefore` and `notAfter` are checked |
 | 10 | KeyPackage signature, version and ciphersuite | ✅ | `checkKeyPackage` |
 | 10 | `init_key` differs from `encryption_key` | ✅ | `checkKeyPackage` |
-| 10 | `KeyPackage.extensions` are listed in capabilities | ❌ | only leaf extensions are checked |
+| 10 | `KeyPackage.extensions` are listed in capabilities | ✅ | `checkKeyPackage` |
 
 ## Ratchet tree and update paths (§7, §12.4.3)
 
 | § | Requirement | Status | Where / notes |
 |---|---|---|---|
 | 7.1 | `unmerged_leaves` are sorted | ✅ | `validateTree` |
-| 7.6 | Each path node has one ciphertext per resolution member | ⚠️ | `processUpdatePath` checks only the receiver's level |
+| 7.6 | Each path node has one ciphertext per resolution member | ✅ | `processUpdatePath` |
 | 7.9 | Parent hashes are valid, on join and on commit | ✅ | `validateTree`, `mergeUpdatePath` |
 | 12.4.3.3 | No trailing blank nodes | ✅ | `decodeRatchetTree` |
 
@@ -71,7 +71,7 @@ Statuses come from reading the code (with the approve-on-removal patch applied),
 | 12.4.3 | GroupInfo signature, tree hash and confirmation tag | ✅ | `joinGroup` |
 | 12.4.3 | `group_id` is unique among your groups | 👤 | `mls.js` does not track your groups |
 | 13.4 | Joiner supports every GroupContext extension | ✅ | `checkCapabilities` in `joinGroup` |
-| 13.4 | No duplicate extension types in any list | ⚠️ | leaf and GroupContextExtensions proposals only |
+| 13.4 | No duplicate extension types in any list | ✅ | `checkKeyPackage`, `checkLeaf`, `applyProposals`, `joinGroup` |
 
 ## Keys and state (§9, §14)
 
@@ -83,7 +83,7 @@ Statuses come from reading the code (with the approve-on-removal patch applied),
 
 ## Suggested order
 
-1. Check `KeyPackage.extensions` against capabilities.
-2. Reject duplicate extension types in every list.
-3. Check the ciphertext count at every level of an update path.
+1. Enforce a maximum LeafNode lifetime.
+2. Bound content size to the AEAD limits.
+3. Check X.509 keys against signature keys, or reject X.509 credentials.
 4. For each row you fix, add a test that fails without the fix.

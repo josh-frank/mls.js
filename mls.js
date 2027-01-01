@@ -627,6 +627,9 @@ async function readKeyPackage(bytes, { now = Math.floor(Date.now() / 1000) } = {
   if (msg.version !== 1 || msg.wireFormat !== 5) fail('not an MLS 1.0 key package');
   return checkKeyPackage(msg.keyPackage, now);
 }
+// at most one extension of each type in any list (13.4)
+const repeatsType = extensions => new Set(extensions.map(e => e.extensionType)).size !== extensions.length;
+
 // what a leaf must satisfy on its own, however it reaches the tree (7.3)
 function checkLeaf(leaf) {
   const fail = why => { throw new Error('invalid leaf node: ' + why); };
@@ -656,7 +659,7 @@ function checkCapabilities(t, extensions) {
 
 async function checkKeyPackage(kp, now) {
   const fail = why => { throw new Error('invalid key package: ' + why); };
-  const leaf = kp.leafNode;
+  const leaf = kp.leafNode, caps = leaf.capabilities;
   if (kp.version !== 1 || kp.cipherSuite !== SUITE) fail('unsupported version or ciphersuite');
   if (leaf.leafNodeSource !== 1) fail('wrong leaf node source');
   if (BigInt(now) < leaf.notBefore || BigInt(now) > leaf.notAfter) fail('outside its lifetime');
@@ -665,6 +668,9 @@ async function checkKeyPackage(kp, now) {
   await checkPublicKey(kp.initKey);
   await checkPublicKey(leaf.encryptionKey);
   checkLeaf(leaf);
+  if (repeatsType(kp.extensions) ||
+      kp.extensions.some(e => e.extensionType > 5 && !caps.extensions.includes(e.extensionType)))
+    fail('bad key package extensions');
   if (!await verifyWithLabel(leaf.signatureKey, 'LeafNodeTBS', LeafNodeContent.write(leaf), leaf.signature))
     fail('bad leaf signature');
   if (!await verifyWithLabel(leaf.signatureKey, 'KeyPackageTBS', KeyPackageContent.write(kp), kp.signature))
@@ -927,9 +933,10 @@ async function processUpdatePath({ tree: t, sender, receiver, updatePath, privat
   const at = path.findIndex(p => covers(p.node, receiver * 2));
   if (at < 0) throw new Error('receiver is not under the update path');
   const added = new Set(addedLeaves.map(i => i * 2));
-  const targets = resolution(t, path[at].copath).filter(x => !added.has(x));
-  const ciphertexts = updatePath.nodes[at].encryptedPathSecret;
-  if (ciphertexts.length !== targets.length) throw new Error('invalid update path: wrong ciphertext count');
+  const recipients = path.map(p => resolution(t, p.copath).filter(x => !added.has(x)));
+  if (recipients.some((r, i) => updatePath.nodes[i].encryptedPathSecret.length !== r.length))
+    throw new Error('invalid update path: wrong ciphertext count');
+  const targets = recipients[at], ciphertexts = updatePath.nodes[at].encryptedPathSecret;
   const mine = targets.findIndex(x => privateKeys.has(x));
   if (mine < 0) throw new Error('no private key for this update path');
   const pathSecret = await decryptWithLabel(privateKeys.get(targets[mine]), 'UpdatePathNode',
@@ -1199,10 +1206,12 @@ class Group {
     if (this.reinit) throw new Error('group is being reinitialized: nothing more can be sent');
   }
 
-  async encrypt(data) {
+  // authenticatedData is sent in the clear, but can't be changed without detection
+  async encrypt(data, { authenticatedData = empty } = {}) {
     this._checkOpen();
     if (this.proposals.size) throw new Error('commit or receive a commit for pending proposals first');
     const content = this._content(1, { applicationData: data });
+    content.authenticatedData = authenticatedData.slice();
     const message = await this._protect(content, await this._sign(content));
     await this.flush(); // the key is recorded as used before the ciphertext gets out
     return message;
@@ -1258,7 +1267,7 @@ class Group {
   }
 
   /* Takes anything another member sent. Resolves to one of
-   *   { group, data, sender }  an application message
+   *   { group, data, authenticatedData, sender }  an application message
    *   { group }                a proposal or a commit: use the returned group from now on
    *   { group: null, removed: true }  that commit removed you */
   async process(bytes, options) {
@@ -1274,7 +1283,8 @@ class Group {
     const opened = msg.wireFormat === 1 ? await this._openPublic(msg.publicMessage)
       : await this._openPrivate(msg.privateMessage);
     const { content } = opened, sender = content.sender.leafIndex;
-    if (content.contentType === 1) return { group: this, data: content.applicationData, sender };
+    if (content.contentType === 1)
+      return { group: this, data: content.applicationData, authenticatedData: content.authenticatedData.slice(), sender };
     if (sender === this.leafIndex) throw new Error('this is your own message');
     if (content.contentType === 2) {
       const ref = await refHash('MLS 1.0 Proposal Reference', concat(u16(opened.wireFormat),
@@ -1486,6 +1496,7 @@ async function joinGroup(welcomeBytes, me, storageKey, { ratchetTree, psks = [] 
     await expandWithLabel(welcomeSecret, 'key', empty, NK),
     await expandWithLabel(welcomeSecret, 'nonce', empty, NN), empty, welcome.encryptedGroupInfo));
   const context = info.groupContext;
+  if (repeatsType(info.extensions) || repeatsType(context.extensions)) throw new Error('duplicate extension');
   if (context.version !== 1 || context.cipherSuite !== SUITE) throw new Error('unsupported group');
 
   const inGroupInfo = info.extensions.find(e => e.extensionType === 2);
