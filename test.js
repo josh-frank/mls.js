@@ -392,3 +392,68 @@ test('authenticated data reaches the receiver', async () => {
   const got = await bob.process(await alice.encrypt(new Uint8Array([4]), { authenticatedData }));
   assert.deepStrictEqual(got.authenticatedData, authenticatedData);
 });
+
+async function threeMembers() {
+  const [a, b, c] = await Promise.all(['alice', 'bob', 'carol'].map(n => mls.createKeyPackage(n, KEY)));
+  const start = await mls.createGroup('g', a, KEY);
+  const added = await start.commit({ add: [b.keyPackage, c.keyPackage] });
+  return { alice: added.group, bob: await mls.joinGroup(added.welcome, b, KEY),
+    carol: await mls.joinGroup(added.welcome, c, KEY) };
+}
+// alice proposes, bob commits, alice and carol follow
+async function proposeAndCommit({ alice, bob, carol }, change, options = {}) {
+  const proposal = await alice.propose(change);
+  await bob.process(proposal);
+  await carol.process(proposal);
+  const step = await bob.commit({ ...options, approve: () => true });
+  const next = { bob: step.group, alice: (await alice.process(step.commit, options)).group,
+    carol: (await carol.process(step.commit, options)).group, welcome: step.welcome };
+  if (next.alice) assert.strictEqual(next.alice.safetyCode(), next.bob.safetyCode());
+  if (next.carol) assert.strictEqual(next.carol.safetyCode(), next.bob.safetyCode());
+  return next;
+}
+
+test('proposed add and remove can be committed by another member', async () => {
+  const dave = await mls.createKeyPackage('dave', KEY);
+  const added = await proposeAndCommit(await threeMembers(), { add: dave.keyPackage });
+  const joined = await mls.joinGroup(added.welcome, dave, KEY);
+  assert.strictEqual(joined.safetyCode(), added.alice.safetyCode());
+  const removed = await proposeAndCommit(added, { remove: 2 });
+  assert.strictEqual(removed.carol, null);
+});
+
+test('an update switches to the new key, also after save and load', async () => {
+  const group = await threeMembers();
+  const proposal = await group.alice.propose({ update: true });
+  await group.bob.process(proposal);
+  const alice = await mls.loadGroup(await group.alice.save(KEY), KEY);
+  const step = await group.bob.commit({ approve: () => true });
+  const next = (await alice.process(step.commit)).group;
+  assert.strictEqual(next.safetyCode(), step.group.safetyCode());
+  // later commits are encrypted to the new key
+  await commitAndFollow(step.group, next);
+});
+
+test('PSK, resumption and extension proposals can be committed', async () => {
+  const psks = [{ id: new Uint8Array([9]), secret: new Uint8Array(32).fill(3) }];
+  let group = await proposeAndCommit(await threeMembers(), { psk: psks[0].id }, { psks });
+  group = await proposeAndCommit(group, { resumption: group.alice.epoch });
+  await proposeAndCommit(group, { extensions: [] });
+});
+
+test('our own proposal goes into our commit without asking', async () => {
+  const { alice, bob, carol } = await threeMembers();
+  const proposal = await alice.propose({ remove: carol.leafIndex });
+  await bob.process(proposal);
+  const step = await alice.commit();
+  assert.strictEqual(step.group.members().length, 2);
+  assert.strictEqual((await bob.process(step.commit)).group.safetyCode(), step.group.safetyCode());
+});
+
+test('proposals nobody could commit are not sent', async () => {
+  const { alice } = await pair();
+  await assert.rejects(alice.propose({ remove: 7 }), /no member/);
+  await assert.rejects(alice.propose({ update: true, remove: 1 }), /one change/);
+  assert.strictEqual(alice.proposals.size, 0);
+});
+

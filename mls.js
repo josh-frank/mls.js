@@ -1266,6 +1266,59 @@ class Group {
     });
   }
 
+  /* Proposes one change for someone else (or, except for an update, yourself) to commit.
+   * Give exactly one of: add (key package blob), remove (leaf index), update (true, to refresh
+   * your own leaf key), psk (external PSK id), resumption (an earlier epoch), extensions (the
+   * group's new list). Resolves to the message to send to every other member. */
+  async propose(change) {
+    this._checkOpen();
+    const kinds = Object.keys(change);
+    if (kinds.length !== 1) throw new Error('propose one change at a time');
+    const [kind] = kinds, value = change[kind];
+    const psk = fields => ({ proposalType: 4,
+      psk: { ...fields, pskNonce: crypto.getRandomValues(new Uint8Array(NH)) } });
+    let proposal, priv;
+    if (kind === 'add') proposal = { proposalType: 1, keyPackage: await readKeyPackage(value) };
+    else if (kind === 'remove') proposal = { proposalType: 3, removed: value };
+    else if (kind === 'update' && value === true) {
+      const keys = await generateKeys('X25519', ['deriveBits']);
+      const { signature, parentHash, notBefore, notAfter, ...old } = this.tree[this.leafIndex * 2].leafNode;
+      const leafNode = { ...old, encryptionKey: keys.pub, leafNodeSource: 2 };
+      leafNode.signature = await signWithLabel(this.signaturePriv, 'LeafNodeTBS',
+        leafTBS(leafNode, this.context.groupId, this.leafIndex));
+      proposal = { proposalType: 2, leafNode };
+      priv = keys.priv;
+    }
+    else if (kind === 'psk') proposal = psk({ pskType: 1, pskId: value.slice() });
+    else if (kind === 'resumption') {
+      if (!this.resumption.has(String(value))) throw new Error('no resumption secret for that epoch');
+      proposal = psk({ pskType: 2, usage: 1, pskGroupId: this.context.groupId, pskEpoch: BigInt(value) });
+    }
+    else if (kind === 'extensions') proposal = { proposalType: 7, extensions: value };
+    else throw new Error('unknown kind of proposal: ' + kind);
+
+    // don't send what nobody could commit: try it as another member would
+    const other = this.members().map(x => x.leafIndex)
+      .find(i => i !== this.leafIndex && !(kind === 'remove' && i === value));
+    await applyProposals({ tree: this.tree, items: [{ proposal, sender: this.leafIndex }],
+      committer: other === undefined ? this.leafIndex : other,
+      groupId: this.context.groupId, extensions: this.context.extensions });
+
+    const content = this._content(2, { proposal });
+    const signature = await this._sign(content);
+    const message = await this._protect(content, signature);
+    // remember it: the commit will only refer to it
+    await this._remember(2, content, signature, priv);
+    await this.flush(); // an update's private key is stored before the proposal gets out
+    return message;
+  }
+
+  async _remember(wireFormat, content, signature, priv) {
+    const ref = await refHash('MLS 1.0 Proposal Reference', concat(u16(wireFormat),
+      FramedContent.write(content), authData(content, signature)));
+    this.proposals.set(ref.join(), { ref, sender: content.sender.leafIndex, proposal: content.proposal, priv });
+  }
+
   /* Takes anything another member sent. Resolves to one of
    *   { group, data, authenticatedData, sender }  an application message
    *   { group }                a proposal or a commit: use the returned group from now on
@@ -1287,9 +1340,7 @@ class Group {
       return { group: this, data: content.applicationData, authenticatedData: content.authenticatedData.slice(), sender };
     if (sender === this.leafIndex) throw new Error('this is your own message');
     if (content.contentType === 2) {
-      const ref = await refHash('MLS 1.0 Proposal Reference', concat(u16(opened.wireFormat),
-        FramedContent.write(content), authData(content, opened.signature)));
-      this.proposals.set(ref.join(), { ref, sender, proposal: content.proposal });
+      await this._remember(opened.wireFormat, content, opened.signature);
       return { group: this, sender, proposal: content.proposal };
     }
     return this._applyCommit(opened, psks, approve);
@@ -1315,6 +1366,9 @@ class Group {
     const epoch = this.context.epoch + 1n;
     let newTree = applied.tree, commitSecret = zeros();
     let privateKeys = survivingKeys(this.privateKeys, this.tree, applied.tree);
+    // if the commit took up an update of ours, switch to its private key
+    const update = items.find(i => i.priv && i.sender === this.leafIndex);
+    if (update) privateKeys.set(this.leafIndex * 2, update.priv);
     if (commit.path) {
       const result = await processUpdatePath({ tree: applied.tree, sender, receiver: this.leafIndex,
         updatePath: commit.path, privateKeys, addedLeaves: applied.addedLeaves,
@@ -1365,6 +1419,7 @@ class Group {
     for (const item of [...newest.filter(isRemove), ...newest.filter(i => !isRemove(i))]) {
       try { await check([...kept, item, ...inline]); }
       catch (e) { continue; /* invalid or conflicting: leave it out */ }
+      if (item.sender === this.leafIndex) { kept.push(item); continue; }
       // someone else's proposal goes out under our name only if the application says so
       let alone;
       try { alone = await check([item]); }
@@ -1442,7 +1497,8 @@ class Group {
     this.destroyed = true;
     await this.secretTree.wipe();
     wipe(this.signaturePriv, ...Object.values(this.secrets),
-      ...this.resumption.values(), ...this.privateKeys.values());
+      ...this.resumption.values(), ...this.privateKeys.values(),
+      ...[...this.proposals.values()].map(p => p.priv));
   }
 }
 

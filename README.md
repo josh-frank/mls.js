@@ -28,6 +28,7 @@ const got = await b.process(await a.encrypt(enc.encode('hi'))); // got.data
 | Call | Does |
 |---|---|
 | `group.commit({ add, remove })` | Changes members or refreshes keys. Returns `{ group, commit, welcome }` |
+| `group.propose(change)` | Proposes an `add`, `remove`, `update`, `psk`, `resumption` or `extensions` change for a commit |
 | `group.process(bytes)` | Handles a message from someone else. **Use the returned `group`** |
 | `group.encrypt(bytes)` | Makes an application message |
 | `group.members()` | Lists leaf index, identity and signature key |
@@ -56,12 +57,12 @@ Passing on 2026-12-31 with Node 22 and test vectors at commit `66e31c5`. `demo.h
 ## To do
 
 **Next**
-- [ ] `group.save()` and `load(bytes)`, including used message counters, so keys are never reused
+- [x] `group.save()` and `load(bytes)`, including used message counters, so keys are never reused
 - [ ] Long-term signing identity (each key package currently makes a new one)
 
 **Protocol gaps**
 - [ ] External commits and external senders
-- [ ] Sending standalone proposals (receiving works)
+- [x] Sending standalone proposals (as PrivateMessage)
 - [ ] ReInit and branching follow-through
 - [ ] Messages arriving late from a previous epoch
 - [ ] Full checks of member capabilities, lifetimes and required extensions when joining
