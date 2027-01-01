@@ -1181,8 +1181,19 @@ class Group {
     return { groupId: this.context.groupId, epoch: this.context.epoch,
       sender: { senderType: 1, leafIndex: this.leafIndex }, authenticatedData: empty, contentType, ...body };
   }
-  _sign(content) {
-    return signWithLabel(this.signaturePriv, 'FramedContentTBS', framedTBS(2, content, this.context));
+  // the signature covers the wire format: 1 is PublicMessage, 2 is PrivateMessage
+  _sign(content, wireFormat = 2) {
+    return signWithLabel(this.signaturePriv, 'FramedContentTBS', framedTBS(wireFormat, content, this.context));
+  }
+  _membershipTag(content, signature, confirmationTag) {
+    return hmac(this.secrets.membershipKey, concat(framedTBS(1, content, this.context),
+      authData(content, signature, confirmationTag)));
+  }
+  // handshake messages only. Not encrypted, so your server can read them (6.2)
+  async _expose(content, signature, confirmationTag) {
+    const membershipTag = await this._membershipTag(content, signature, confirmationTag);
+    return MLSMessage.write({ version: 1, wireFormat: 1,
+      publicMessage: { content, signature, confirmationTag, membershipTag } });
   }
   async _protect(content, signature, confirmationTag) {
     const type = content.contentType === 1 ? 'application' : 'handshake';
@@ -1236,8 +1247,7 @@ class Group {
     if (content.sender.senderType !== 1) throw new Error('external senders are not supported');
     if (content.contentType === 1) throw new Error('application data must be encrypted');
     await this._checkSignature(1, content, m.signature);
-    const tag = await hmac(this.secrets.membershipKey, concat(framedTBS(1, content, this.context),
-      authData(content, m.signature, m.confirmationTag)));
+    const tag = await this._membershipTag(content, m.signature, m.confirmationTag);
     if (!sameBytes(tag, m.membershipTag)) throw new Error('bad membership tag');
     return { wireFormat: 1, content, signature: m.signature, confirmationTag: m.confirmationTag };
   }
@@ -1269,8 +1279,9 @@ class Group {
   /* Proposes one change for someone else (or, except for an update, yourself) to commit.
    * Give exactly one of: add (key package blob), remove (leaf index), update (true, to refresh
    * your own leaf key), psk (external PSK id), resumption (an earlier epoch), extensions (the
-   * group's new list). Resolves to the message to send to every other member. */
-  async propose(change) {
+   * group's new list). Resolves to the message to send to every other member.
+   * publicMessage: true sends it unencrypted. */
+  async propose(change, { publicMessage = false } = {}) {
     this._checkOpen();
     const kinds = Object.keys(change);
     if (kinds.length !== 1) throw new Error('propose one change at a time');
@@ -1305,10 +1316,12 @@ class Group {
       groupId: this.context.groupId, extensions: this.context.extensions });
 
     const content = this._content(2, { proposal });
-    const signature = await this._sign(content);
-    const message = await this._protect(content, signature);
+    const wireFormat = publicMessage ? 1 : 2;
+    const signature = await this._sign(content, wireFormat);
+    const message = publicMessage ? await this._expose(content, signature)
+      : await this._protect(content, signature);
     // remember it: the commit will only refer to it
-    await this._remember(2, content, signature, priv);
+    await this._remember(wireFormat, content, signature, priv);
     await this.flush(); // an update's private key is stored before the proposal gets out
     return message;
   }
@@ -1433,7 +1446,8 @@ class Group {
   /* add: key package blobs. remove: leaf indexes (see members()).
    * Resolves to { group, commit, welcome }: send `commit` to current members, `welcome`
    * (null if nobody was added) to the new ones. */
-  async commit({ add = [], remove = [], psks = [], approve = () => false } = {}) {
+  async commit({ add = [], remove = [], psks = [], approve = () => false,
+    publicMessage = false } = {}) {
     this._checkOpen();
     const inline = [];
     for (const bytes of add)
@@ -1452,15 +1466,17 @@ class Group {
     const content = this._content(3, { commit: {
       proposals: [...references, ...inline.map(proposal => ({ type: 1, proposal }))],
       path: path.updatePath } });
-    const signature = await this._sign(content);
+    const wireFormat = publicMessage ? 1 : 2;
+    const signature = await this._sign(content, wireFormat);
     const context = { ...this.context, epoch, extensions: applied.extensions,
       treeHash: await treeHash(path.tree),
-      confirmedTranscriptHash: await transcriptHash(this.interim, 2, content, signature) };
+      confirmedTranscriptHash: await transcriptHash(this.interim, wireFormat, content, signature) };
     const pskSecret = await pskSecretFrom(await findPsks(applied.psks, psks, this));
     const secrets = await keySchedule({ initSecret: this.secrets.initSecret,
       commitSecret: path.commitSecret, pskSecret, groupContext: GroupContext.write(context) });
     const confirmationTag = await hmac(secrets.confirmationKey, context.confirmedTranscriptHash);
-    const commit = await this._protect(content, signature, confirmationTag);
+    const commit = publicMessage ? await this._expose(content, signature, confirmationTag)
+      : await this._protect(content, signature, confirmationTag);
 
     let welcome = null;
     const added = items.filter(i => i.proposal.proposalType === 1);

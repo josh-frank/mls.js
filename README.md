@@ -44,6 +44,8 @@ const got = await b.process(await a.encrypt(enc.encode('hi'))); // got.data
   `{ committer, proposals, added, removed, changed }` and must return `true`. Without it, `process()`
   refuses identity or signature key changes, and `commit()` leaves out other members' proposals.
 - Your server must accept only one commit per epoch.
+- Proposals and commits are encrypted by default. Pass `{ publicMessage: true }` to `commit()`, or as
+  the second argument of `propose()`, to send them readable by your server.
 
 ## Test
 
@@ -62,7 +64,7 @@ Passing on 2026-12-31 with Node 22 and test vectors at commit `66e31c5`. `demo.h
 
 **Protocol gaps**
 - [ ] External commits and external senders
-- [x] Sending standalone proposals (as PrivateMessage)
+- [x] Sending standalone proposals
 - [ ] ReInit and branching follow-through
 - [ ] Messages arriving late from a previous epoch
 - [ ] Full checks of member capabilities, lifetimes and required extensions when joining

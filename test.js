@@ -457,3 +457,24 @@ test('proposals nobody could commit are not sent', async () => {
   assert.strictEqual(alice.proposals.size, 0);
 });
 
+test('proposals and commits can be sent as PublicMessage', async () => {
+  const { alice, bob, carol } = await threeMembers();
+  const proposal = await alice.propose({ update: true }, { publicMessage: true });
+  await bob.process(proposal);
+  await carol.process(proposal);
+  const step = await bob.commit({ publicMessage: true, approve: () => true });
+  for (const message of [proposal, step.commit])
+    assert.strictEqual(m.decode(m.codecs.MLSMessage, message).wireFormat, 1);
+  for (const member of [alice, carol])
+    assert.strictEqual((await member.process(step.commit)).group.safetyCode(), step.group.safetyCode());
+});
+
+test('a PublicMessage with a wrong membership tag is refused', async () => {
+  const { alice, bob } = await pair();
+  const { commit } = await alice.commit({ publicMessage: true });
+  const bad = commit.slice();
+  bad[bad.length - 1] ^= 1;
+  await assert.rejects(bob.process(bad), /bad membership tag/);
+  assert((await bob.process(commit)).group);
+});
+
