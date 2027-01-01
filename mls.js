@@ -1291,8 +1291,12 @@ class Group {
     const applied = await applyProposals({ tree: this.tree, items, committer: sender,
       groupId: this.context.groupId, extensions: this.context.extensions });
     if (applied.pathRequired && !commit.path) throw new Error('invalid commit: path required');
-    if (items.some(i => i.proposal.proposalType === 3 && i.proposal.removed === this.leafIndex))
+    if (items.some(i => i.proposal.proposalType === 3 && i.proposal.removed === this.leafIndex)) {
+      // we can't check the confirmation tag without the new secrets, but the app still decides
+      const change = describeChange(this.tree, applied.tree, items, applied.addedLeaves, sender);
+      if (await approve(change) !== true) throw new Error('commit rejected by application');
       return { group: null, removed: true };
+    }
     const epoch = this.context.epoch + 1n;
     let newTree = applied.tree, commitSecret = zeros();
     let privateKeys = survivingKeys(this.privateKeys, this.tree, applied.tree);

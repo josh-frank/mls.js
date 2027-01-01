@@ -292,3 +292,11 @@ for (const file of ['vectors.js', 'hostile.js'])
     const run = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 240000 });
     assert.strictEqual(run.status, 0, run.stderr);
   });
+
+test('approve() can reject our own removal', async () => {
+  const { alice, bob } = await pair();
+  const remove = async () => (await alice.commit({ remove: [bob.leafIndex] })).commit;
+  await assert.rejects(bob.process(await remove(), { approve: () => false }), /rejected by application/);
+  assert.deepStrictEqual(await bob.process(await remove(), { approve: () => true }),
+    { group: null, removed: true });
+});
