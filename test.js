@@ -300,3 +300,52 @@ test('approve() can reject our own removal', async () => {
   assert.deepStrictEqual(await bob.process(await remove(), { approve: () => true }),
     { group: null, removed: true });
 });
+
+// a copy of the library that skips the member check when sending, to play a faulty peer
+function faultyPeer() {
+  const source = fs.readFileSync(path.join(__dirname, 'mls.js'), 'utf8');
+  const call = 'checkCapabilities(out, newExtensions);';
+  assert(source.includes(call));
+  const module = { exports: {} };
+  new Function('module', source.replace(call, ''))(module);
+  return module.exports;
+}
+
+test('joining a group with an unsupported extension is refused', async () => {
+  const peer = faultyPeer();
+  const a = await mls.createKeyPackage('alice', KEY), b = await mls.createKeyPackage('bob', KEY);
+  const group = await peer.createGroup('g', a, KEY);
+  group.context.extensions = [{ extensionType: 0xff00, extensionData: new Uint8Array(0) }];
+  const { welcome } = await group.commit({ add: [b.keyPackage] });
+  await assert.rejects(mls.joinGroup(welcome, b, KEY), /unsupported extension/);
+});
+
+test('a commit path leaf with bad capabilities is refused', async () => {
+  const peer = faultyPeer();
+  const a = await mls.createKeyPackage('alice', KEY), b = await mls.createKeyPackage('bob', KEY);
+  const start = await peer.createGroup('g', a, KEY);
+  const added = await start.commit({ add: [b.keyPackage] });
+  const bob = await mls.joinGroup(added.welcome, b, KEY);
+  added.group.tree[0].leafNode.capabilities.credentials = [];
+  const { commit } = await added.group.commit();
+  await assert.rejects(bob.process(commit), /capabilities do not match/);
+});
+
+test('nothing can be sent after a ReInit commit', async () => {
+  const [a, b, c] = await Promise.all(['alice', 'bob', 'carol'].map(n => mls.createKeyPackage(n, KEY)));
+  const start = await mls.createGroup('g', a, KEY);
+  const added = await start.commit({ add: [b.keyPackage, c.keyPackage] });
+  const alice = added.group;
+  const bob = await mls.joinGroup(added.welcome, b, KEY), carol = await mls.joinGroup(added.welcome, c, KEY);
+  const content = alice._content(2, { proposal: { proposalType: 5, groupId: new Uint8Array([1]),
+    version: 1, cipherSuite: 1, extensions: [] } });
+  const proposal = await alice._protect(content, await alice._sign(content));
+  await bob.process(proposal);
+  await carol.process(proposal);
+  const step = await bob.commit({ approve: () => true });
+  const received = (await carol.process(step.commit)).group;
+  for (const group of [step.group, received, await mls.loadGroup(await received.save(KEY), KEY)]) {
+    await assert.rejects(group.encrypt(new Uint8Array(1)), /reinitialized/);
+    await assert.rejects(group.commit(), /reinitialized/);
+  }
+});

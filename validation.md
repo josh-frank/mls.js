@@ -32,9 +32,9 @@ Statuses come from reading the code (with the approve-on-removal patch applied),
 | 5.3 | X.509 certificate key matches the signature key | ❌ | certificates are parsed, never inspected |
 | 5.3.1 | Every new credential is validated | 👤 | `approve` on commits; check `members()` after joining |
 | 7.3 | LeafNode signature is valid | ✅ | `checkKeyPackage`, `applyProposals`, `mergeUpdatePath`, `validateTree` |
-| 7.3 | Leaf extensions are listed in its capabilities | ⚠️ | KeyPackages only |
-| 7.3 | Members support the group's requirements and credential types | ⚠️ | `applyProposals`; not on joining |
-| 7.3 | Commit path leaf has acceptable capabilities | ❌ | `mergeUpdatePath` does not check them |
+| 7.3 | Leaf extensions are listed in its capabilities | ✅ | `checkLeaf` |
+| 7.3 | Members support the group's requirements and credential types | ✅ | `checkCapabilities`, on commits and joining |
+| 7.3 | Commit path leaf has acceptable capabilities | ✅ | `checkLeaf`, `checkCapabilities` |
 | 7.2 | A maximum LeafNode lifetime is enforced | ❌ | only `notBefore` and `notAfter` are checked |
 | 10 | KeyPackage signature, version and ciphersuite | ✅ | `checkKeyPackage` |
 | 10 | `init_key` differs from `encryption_key` | ✅ | `checkKeyPackage` |
@@ -61,7 +61,7 @@ Statuses come from reading the code (with the approve-on-removal patch applied),
 | 12.4 | Path is present when required | ✅ | `_applyCommit` |
 | 12.4 | Pending proposals are committed before sending data | ✅ | `encrypt` |
 | 12.4.2 | Confirmation tag is valid | ✅ | `_applyCommit` (a removed member cannot check it) |
-| 12.4.2 | Group stops sending after a ReInit | ❌ | `applied.reinit` is ignored |
+| 12.4.2 | Group stops sending after a ReInit | ✅ | `_checkOpen`; creating the new group is still missing |
 | 12.4.3.2 | External commits | ➖ | rejected |
 
 ## Joining (§11, §12.4.3, §13)
@@ -70,7 +70,7 @@ Statuses come from reading the code (with the approve-on-removal patch applied),
 |---|---|---|---|
 | 12.4.3 | GroupInfo signature, tree hash and confirmation tag | ✅ | `joinGroup` |
 | 12.4.3 | `group_id` is unique among your groups | 👤 | `mls.js` does not track your groups |
-| 13.4 | Joiner supports every GroupContext extension | ❌ | `joinGroup` |
+| 13.4 | Joiner supports every GroupContext extension | ✅ | `checkCapabilities` in `joinGroup` |
 | 13.4 | No duplicate extension types in any list | ⚠️ | leaf and GroupContextExtensions proposals only |
 
 ## Keys and state (§9, §14)
@@ -83,7 +83,7 @@ Statuses come from reading the code (with the approve-on-removal patch applied),
 
 ## Suggested order
 
-1. Check capabilities and GroupContext extensions in `joinGroup`.
-2. Validate the commit path leaf in `mergeUpdatePath`.
-3. Stop sending after a ReInit.
+1. Check `KeyPackage.extensions` against capabilities.
+2. Reject duplicate extension types in every list.
+3. Check the ciphertext count at every level of an update path.
 4. For each row you fix, add a test that fails without the fix.

@@ -1195,7 +1195,12 @@ class Group {
       privateMessage: { ...header, encryptedSenderData, ciphertext } });
   }
 
+  _checkOpen() {
+    if (this.reinit) throw new Error('group is being reinitialized: nothing more can be sent');
+  }
+
   async encrypt(data) {
+    this._checkOpen();
     if (this.proposals.size) throw new Error('commit or receive a commit for pending proposals first');
     const content = this._content(1, { applicationData: data });
     const message = await this._protect(content, await this._sign(content));
@@ -1320,14 +1325,15 @@ class Group {
     // asked only once the commit has passed every check, and before anything is adopted
     const change = describeChange(this.tree, newTree, items, applied.addedLeaves, sender);
     if (await approve(change) !== true) throw new Error('commit rejected by application');
-    return { group: await this._next({ tree: newTree, context, secrets, privateKeys, confirmationTag }) };
+    return { group: await this._next({ tree: newTree, context, secrets, privateKeys, confirmationTag,
+      reinit: applied.reinit }) };
   }
 
-  async _next({ tree: newTree, context, secrets, privateKeys, confirmationTag }) {
+  async _next({ tree: newTree, context, secrets, privateKeys, confirmationTag, reinit }) {
     const resumption = new Map(this.resumption).set(context.epoch.toString(), secrets.resumptionPsk.slice());
     for (const epoch of resumption.keys()) if (resumption.size > 5) resumption.delete(epoch);
     return new Group({ tree: newTree, context, secrets, privateKeys, resumption, leafIndex: this.leafIndex,
-      sink: this.sink,
+      sink: this.sink, reinit,
       signaturePriv: this.signaturePriv.slice(),
       interim: await interimHash(context.confirmedTranscriptHash, confirmationTag) });
   }
@@ -1363,6 +1369,7 @@ class Group {
    * Resolves to { group, commit, welcome }: send `commit` to current members, `welcome`
    * (null if nobody was added) to the new ones. */
   async commit({ add = [], remove = [], psks = [], approve = () => false } = {}) {
+    this._checkOpen();
     const inline = [];
     for (const bytes of add)
       inline.push({ proposalType: 1, keyPackage: await readKeyPackage(bytes) });
@@ -1415,7 +1422,7 @@ class Group {
     }
     wipe(secrets.joinerSecret, secrets.welcomeSecret, path.commitSecret, ...path.pathSecrets.values());
     const group = await this._next({ tree: path.tree, context, secrets,
-      privateKeys: path.privateKeys, confirmationTag });
+      privateKeys: path.privateKeys, confirmationTag, reinit: applied.reinit });
     await this.flush(); // still the old epoch: the server may reject this commit
     return { group, commit, welcome };
   }
